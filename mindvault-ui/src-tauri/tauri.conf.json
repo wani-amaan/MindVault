@@ -1,0 +1,27 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "MindVault",
+  "version": "1.0.0",
+  "identifier": "com.mindvault.desktop",
+  "build": {
+    "beforeDevCommand": "npm run dev",
+    "devUrl": "http://localhost:1420",
+    "beforeBuildCommand": "npm run build",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "windows": [
+      {
+        "title": "MindVault",
+        "width": 980,
+        "height": 660,
+        "dragDropEnabled": false,
+        "minWidth": 640,
+        "minHeight": 500
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self'; connect-src 'self' http://127.0.0.1:8765 http://localhost:8765; img-src 'self' data:; style-src 'self' 'unsafe-inline'"
+    }
+  }
+}

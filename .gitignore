@@ -1,0 +1,42 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+build/
+dist/
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+
+# Node & Frontend
+node_modules/
+npm-debug.log*
+mindvault-ui/dist/
+dist-ssr/
+*.local
+
+# Tauri & Rust
+target/
+mindvault-ui/src-tauri/target/
+*.msi
+*.exe
+
+# Local databases
+data/*.db
+data/*.db-shm
+data/*.db-wal
+data/*.json
+
+# Environment variables & secrets
+.env
+.env.*
+!.env.example
+
+# IDE & OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+desktop.ini

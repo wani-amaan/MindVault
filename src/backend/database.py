@@ -1,0 +1,298 @@
+"""
+database.py - MindVault SQLite WAL + FTS5 Storage Engine
+"""
+from __future__ import annotations
+
+import json
+import os
+from typing import Any, Dict, List, Optional
+
+import aiosqlite
+
+from src.backend.models import (
+    ChunkRecord,
+    DocumentRecord,
+    FactCheckClaimItem,
+    FactCheckReport,
+)
+
+SCHEMA_SQL = """
+PRAGMA journal_mode = WAL;
+PRAGMA busy_timeout = 5000;
+PRAGMA foreign_keys = ON;
+
+CREATE TABLE IF NOT EXISTS documents (
+    id TEXT PRIMARY KEY,
+    title TEXT NOT NULL,
+    source_type TEXT NOT NULL,
+    file_hash_sha256 TEXT NOT NULL UNIQUE,
+    raw_text TEXT NOT NULL,
+    chunk_count INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS chunks (
+    id TEXT PRIMARY KEY,
+    document_id TEXT NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
+    chunk_index INTEGER NOT NULL,
+    page_number INTEGER NOT NULL DEFAULT 1,
+    content TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(
+    chunk_id UNINDEXED,
+    document_id UNINDEXED,
+    doc_title,
+    content,
+    tokenize = 'porter unicode61'
+);
+
+CREATE TABLE IF NOT EXISTS fact_checks (
+    id TEXT PRIMARY KEY,
+    document_id TEXT NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
+    summary TEXT NOT NULL,
+    provider_used TEXT NOT NULL,
+    items_json TEXT NOT NULL,
+    wikipedia_sources_json TEXT NOT NULL DEFAULT '[]',
+    created_at TEXT NOT NULL
+);
+"""
+
+
+class DatabaseEngine:
+    def __init__(self, db_path: str = "data/mindvault.db") -> None:
+        self.db_path = db_path
+        parent = os.path.dirname(os.path.abspath(db_path))
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+
+    async def initialize(self) -> None:
+        async with aiosqlite.connect(self.db_path) as db:
+            await db.executescript(SCHEMA_SQL)
+            await db.commit()
+
+    async def get_document_by_hash(self, sha256_hash: str) -> Optional[Dict[str, Any]]:
+        async with aiosqlite.connect(self.db_path) as db:
+            db.row_factory = aiosqlite.Row
+            async with db.execute(
+                "SELECT id, title, source_type, file_hash_sha256, chunk_count, created_at FROM documents WHERE file_hash_sha256 = ?",
+                (sha256_hash,),
+            ) as cursor:
+                row = await cursor.fetchone()
+                return dict(row) if row else None
+
+    async def insert_document_with_chunks(
+        self, doc: DocumentRecord, chunks: List[ChunkRecord]
+    ) -> DocumentRecord:
+        async with aiosqlite.connect(self.db_path) as db:
+            await db.execute("PRAGMA foreign_keys = ON;")
+            await db.execute(
+                """
+                INSERT INTO documents (id, title, source_type, file_hash_sha256, raw_text, chunk_count, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    doc.id,
+                    doc.title,
+                    doc.source_type,
+                    doc.file_hash_sha256,
+                    doc.raw_text,
+                    len(chunks),
+                    doc.created_at,
+                ),
+            )
+            for chunk in chunks:
+                await db.execute(
+                    """
+                    INSERT INTO chunks (id, document_id, chunk_index, page_number, content, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        chunk.id,
+                        chunk.document_id,
+                        chunk.chunk_index,
+                        chunk.page_number,
+                        chunk.content,
+                        chunk.created_at,
+                    ),
+                )
+                await db.execute(
+                    """
+                    INSERT INTO chunks_fts (chunk_id, document_id, doc_title, content)
+                    VALUES (?, ?, ?, ?)
+                    """,
+                    (chunk.id, chunk.document_id, doc.title, chunk.content),
+                )
+            await db.commit()
+        doc.chunk_count = len(chunks)
+        return doc
+
+    async def list_documents(self) -> List[Dict[str, Any]]:
+        async with aiosqlite.connect(self.db_path) as db:
+            db.row_factory = aiosqlite.Row
+            async with db.execute(
+                """
+                SELECT id, title, source_type, file_hash_sha256, chunk_count,
+                       substr(raw_text, 1, 240) AS preview, created_at
+                FROM documents
+                ORDER BY created_at DESC
+                """
+            ) as cursor:
+                return [dict(r) for r in await cursor.fetchall()]
+
+    async def get_document(self, doc_id: str) -> Optional[Dict[str, Any]]:
+        async with aiosqlite.connect(self.db_path) as db:
+            db.row_factory = aiosqlite.Row
+            async with db.execute(
+                "SELECT * FROM documents WHERE id = ?", (doc_id,)
+            ) as cursor:
+                doc_row = await cursor.fetchone()
+                if not doc_row:
+                    return None
+                doc_dict = dict(doc_row)
+
+            async with db.execute(
+                """
+                SELECT id, document_id, chunk_index, page_number, content, created_at
+                FROM chunks
+                WHERE document_id = ?
+                ORDER BY chunk_index ASC
+                """,
+                (doc_id,),
+            ) as cursor:
+                doc_dict["chunks"] = [dict(r) for r in await cursor.fetchall()]
+
+            return doc_dict
+
+    async def delete_document(self, doc_id: str) -> bool:
+        async with aiosqlite.connect(self.db_path) as db:
+            await db.execute("PRAGMA foreign_keys = ON;")
+            async with db.execute(
+                "SELECT id FROM documents WHERE id = ?", (doc_id,)
+            ) as cursor:
+                if not await cursor.fetchone():
+                    return False
+
+            await db.execute("DELETE FROM chunks_fts WHERE document_id = ?", (doc_id,))
+            await db.execute("DELETE FROM documents WHERE id = ?", (doc_id,))
+            await db.commit()
+            return True
+
+    async def search_chunks(
+        self, query: str, document_id: Optional[str] = None, limit: int = 6
+    ) -> List[Dict[str, Any]]:
+        sanitized = "".join(c for c in query if c.isalnum() or c in (" ", "-", "_")).strip()
+        words = [w for w in sanitized.split() if len(w) > 1]
+
+        async with aiosqlite.connect(self.db_path) as db:
+            db.row_factory = aiosqlite.Row
+            rows: List[Any] = []
+
+            if words:
+                fts_match = " OR ".join(f'"{w}"*' for w in words)
+                sql = """
+                    SELECT c.id AS chunk_id, c.document_id, d.title AS document_title,
+                           c.chunk_index, c.page_number, c.content,
+                           bm25(chunks_fts) AS rank
+                    FROM chunks_fts fts
+                    JOIN chunks c ON fts.chunk_id = c.id
+                    JOIN documents d ON c.document_id = d.id
+                    WHERE chunks_fts MATCH ?
+                """
+                params: List[Any] = [fts_match]
+                if document_id:
+                    sql += " AND c.document_id = ?"
+                    params.append(document_id)
+                sql += " ORDER BY rank LIMIT ?"
+                params.append(limit)
+
+                try:
+                    async with db.execute(sql, tuple(params)) as cursor:
+                        rows = list(await cursor.fetchall())
+                except Exception:
+                    rows = []
+
+            # Fallback to sequential chunks if FTS5 had no literal token matches
+            if not rows:
+                fb_sql = """
+                    SELECT c.id AS chunk_id, c.document_id, d.title AS document_title,
+                           c.chunk_index, c.page_number, c.content, 0.0 AS rank
+                    FROM chunks c
+                    JOIN documents d ON c.document_id = d.id
+                """
+                fb_params: List[Any] = []
+                if document_id:
+                    fb_sql += " WHERE c.document_id = ?"
+                    fb_params.append(document_id)
+                fb_sql += " ORDER BY d.created_at DESC, c.chunk_index ASC LIMIT ?"
+                fb_params.append(limit)
+
+                async with db.execute(fb_sql, tuple(fb_params)) as cursor:
+                    rows = list(await cursor.fetchall())
+
+            return [dict(r) for r in rows]
+
+    async def save_fact_check(self, report: FactCheckReport) -> FactCheckReport:
+        async with aiosqlite.connect(self.db_path) as db:
+            await db.execute("PRAGMA foreign_keys = ON;")
+            await db.execute(
+                """
+                INSERT INTO fact_checks (id, document_id, summary, provider_used, items_json, wikipedia_sources_json, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    report.id,
+                    report.document_id,
+                    report.summary,
+                    report.provider_used,
+                    json.dumps([item.model_dump() for item in report.items]),
+                    json.dumps(report.wikipedia_sources),
+                    report.created_at,
+                ),
+            )
+            await db.commit()
+        return report
+
+    async def get_latest_fact_check(self, doc_id: str) -> Optional[FactCheckReport]:
+        async with aiosqlite.connect(self.db_path) as db:
+            db.row_factory = aiosqlite.Row
+            async with db.execute(
+                """
+                SELECT * FROM fact_checks
+                WHERE document_id = ?
+                ORDER BY created_at DESC
+                LIMIT 1
+                """,
+                (doc_id,),
+            ) as cursor:
+                row = await cursor.fetchone()
+                if not row:
+                    return None
+                data = dict(row)
+                items_raw = json.loads(data.get("items_json") or "[]")
+                wiki_raw = json.loads(data.get("wikipedia_sources_json") or "[]")
+                return FactCheckReport(
+                    id=data["id"],
+                    document_id=data["document_id"],
+                    summary=data["summary"],
+                    provider_used=data["provider_used"],
+                    items=[FactCheckClaimItem(**i) for i in items_raw],
+                    wikipedia_sources=wiki_raw,
+                    created_at=data["created_at"],
+                )
+
+    async def get_other_documents_context(self, exclude_doc_id: str, limit: int = 5) -> List[Dict[str, str]]:
+        async with aiosqlite.connect(self.db_path) as db:
+            db.row_factory = aiosqlite.Row
+            async with db.execute(
+                """
+                SELECT id, title, substr(raw_text, 1, 800) AS excerpt
+                FROM documents
+                WHERE id != ?
+                ORDER BY created_at DESC
+                LIMIT ?
+                """,
+                (exclude_doc_id, limit),
+            ) as cursor:
+                return [dict(r) for r in await cursor.fetchall()]

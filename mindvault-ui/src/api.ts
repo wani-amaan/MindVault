@@ -1,0 +1,177 @@
+import axios from "axios";
+
+const API_BASE = "http://127.0.0.1:8765";
+
+export const api = axios.create({
+  baseURL: API_BASE,
+  timeout: 45000,
+});
+
+export interface ProviderKeysPayload {
+  gemini_keys: string[];
+  groq_keys: string[];
+  openrouter_keys: string[];
+}
+
+export interface DocumentSummary {
+  id: string;
+  title: string;
+  source_type: string;
+  file_hash_sha256: string;
+  chunk_count: number;
+  preview: string;
+  created_at: string;
+}
+
+export interface ChunkItem {
+  id: string;
+  document_id: string;
+  chunk_index: number;
+  page_number: number;
+  content: string;
+  created_at: string;
+}
+
+export interface DocumentDetail extends DocumentSummary {
+  raw_text: string;
+  chunks: ChunkItem[];
+}
+
+export interface SearchHit {
+  chunk_id: string;
+  document_id: string;
+  document_title: string;
+  chunk_index: number;
+  page_number: number;
+  content: string;
+  rank: number;
+}
+
+export type FactCheckStatus =
+  | "SUPPORTED"
+  | "FACTUALLY_INCONSISTENT"
+  | "INTERNAL_CONFLICT"
+  | "UNVERIFIED";
+
+export interface FactCheckClaimItem {
+  claim: string;
+  quote: string;
+  status: FactCheckStatus;
+  explanation: string;
+  source_url?: string | null;
+}
+
+export interface WikipediaSource {
+  title: string;
+  url: string;
+  extract: string;
+}
+
+export interface FactCheckReport {
+  id: string;
+  document_id: string;
+  summary: string;
+  provider_used: string;
+  items: FactCheckClaimItem[];
+  wikipedia_sources: WikipediaSource[];
+  created_at: string;
+}
+
+export interface ChatCitation {
+  document_id: string;
+  document_title: string;
+  chunk_index: number;
+  excerpt: string;
+}
+
+export interface ChatResponse {
+  question: string;
+  answer: string;
+  provider_used: string;
+  citations: ChatCitation[];
+}
+
+export const MindVaultAPI = {
+  checkHealth: async () => {
+    const res = await api.get("/");
+    return res.data;
+  },
+
+  listDocuments: async (): Promise<DocumentSummary[]> => {
+    const res = await api.get("/documents");
+    return res.data.documents || [];
+  },
+
+  getDocument: async (docId: string): Promise<DocumentDetail> => {
+    const res = await api.get(`/documents/${docId}`);
+    return res.data;
+  },
+
+  deleteDocument: async (docId: string): Promise<void> => {
+    await api.delete(`/documents/${docId}`);
+  },
+
+  ingestText: async (title: string, content: string) => {
+    const res = await api.post("/documents/text", { title, content });
+    return res.data;
+  },
+
+  uploadFile: async (file: File) => {
+    const formData = new FormData();
+    formData.append("file", file);
+    const res = await api.post("/documents/upload", formData, {
+      headers: { "Content-Type": "multipart/form-data" },
+    });
+    return res.data;
+  },
+
+  searchDocuments: async (query: string, documentId?: string): Promise<SearchHit[]> => {
+    const res = await api.get("/documents/search", {
+      params: { q: query, document_id: documentId || undefined, limit: 10 },
+    });
+    return res.data.results || [];
+  },
+
+  getLatestFactCheck: async (docId: string): Promise<FactCheckReport | null> => {
+    const res = await api.get(`/documents/${docId}/fact-check`);
+    return res.data.report || null;
+  },
+
+  runFactCheck: async (
+    docId: string,
+    apiKeys?: ProviderKeysPayload
+  ): Promise<FactCheckReport> => {
+    const res = await api.post(`/documents/${docId}/fact-check`, {
+      api_keys: apiKeys || null,
+    });
+    return res.data;
+  },
+
+  askChat: async (
+    question: string,
+    documentId?: string,
+    apiKeys?: ProviderKeysPayload
+  ): Promise<ChatResponse> => {
+    const res = await api.post("/chat/ask", {
+      question,
+      document_id: documentId || null,
+      top_k: 6,
+      api_keys: apiKeys || null,
+    });
+    return res.data;
+  },
+
+  testApiKeys: async (
+    apiKeys?: ProviderKeysPayload
+  ): Promise<{ status: string; provider: string; reply: string }> => {
+    const res = await api.post("/ai/test-keys", apiKeys || null);
+    return res.data;
+  },
+
+  exportFactCheck: async (
+    docId: string
+  ): Promise<{ saved_path: string; filename: string; markdown: string }> => {
+    const res = await api.post(`/documents/${docId}/fact-check/export`);
+    return res.data;
+  },
+};
