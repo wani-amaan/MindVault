@@ -346,28 +346,111 @@ def _is_refusal_answer(answer: str) -> bool:
     return any(phrase in lowered for phrase in _REFUSAL_PHRASES)
 
 
+_CHAT_STOPWORDS = {
+    "a", "an", "and", "are", "as", "at", "be", "been", "being", "by", "can",
+    "could", "did", "do", "does", "for", "from", "had", "has", "have", "how",
+    "in", "into", "is", "it", "its", "many", "much", "of", "on", "or", "should",
+    "tell", "that", "the", "their", "there", "these", "they", "this", "to",
+    "was", "were", "what", "when", "where", "which", "who", "whom", "why",
+    "will", "with", "would", "explain", "describe", "summarize", "give", "me",
+}
+
+
+def _extract_query_keywords(question: str) -> List[str]:
+    tokens = re.findall(r"[a-z0-9]+", question.lower())
+    return [t for t in tokens if len(t) >= 2 and t not in _CHAT_STOPWORDS]
+
+
+def _score_sentence(sentence: str, keywords: List[str], q_lower: str) -> float:
+    s_lower = sentence.lower()
+    s_tokens = re.findall(r"[a-z0-9]+", s_lower)
+    if not s_tokens or not keywords:
+        return 0.0
+
+    score = 0.0
+    for kw in keywords:
+        if any(tok == kw or tok.startswith(kw[:4]) for tok in s_tokens if len(kw) >= 4) or kw in s_tokens:
+            score += 2.0
+
+    if score == 0.0:
+        return 0.0
+
+    # Question-intent boosts
+    if q_lower.startswith("when") and re.search(r"\b(?:19|20)\d{2}\b|\b(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)", s_lower):
+        score += 1.5
+    if any(w in q_lower for w in ("how much", "how many", "budget", "cost", "price", "percent", "number", "score")) and re.search(r"\d", s_lower):
+        score += 1.5
+    if q_lower.startswith("who") and re.search(r"\b[A-Z][a-z]+\s+[A-Z][a-z]+\b", sentence):
+        score += 1.0
+
+    return score
+
+
 def _build_local_chat_fallback(
-    chunks: List[Dict[str, Any]], reason: str
+    question: str, chunks: List[Dict[str, Any]], reason: str
 ) -> Tuple[str, List[ChatCitation]]:
-    matched = [c for c in chunks if c.get("rank", 0.0) != 0.0]
-    chosen = matched[:3] if matched else chunks[:2]
+    keywords = _extract_query_keywords(question)
+    q_lower = question.lower().strip()
+
+    # Special handling for summary requests
+    if any(w in q_lower for w in ("summarize", "summary", "overview")) and not keywords:
+        top = chunks[:3]
+        lines = [
+            "Direct summary preview from your uploaded document (offline mode):",
+            "",
+        ]
+        citations = []
+        for c in top:
+            lines.append(f"- **[{c['document_title']} | Section {c['chunk_index'] + 1}]** {_clean_excerpt(c['content'], max_len=220)}")
+            citations.append(
+                ChatCitation(
+                    document_id=c["document_id"],
+                    document_title=c["document_title"],
+                    chunk_index=c["chunk_index"],
+                    excerpt=_clean_excerpt(c["content"], max_len=140),
+                )
+            )
+        return "\n".join(lines), citations
+
+    scored_sentences: List[Tuple[float, str, Dict[str, Any]]] = []
+    for c in chunks:
+        raw_sents = re.split(r"(?<=[.!?])\s+|\n+", c["content"].strip())
+        for sent in raw_sents:
+            clean_s = re.sub(r"\s+", " ", sent).strip()
+            if len(clean_s) < 12:
+                continue
+            sc = _score_sentence(clean_s, keywords, q_lower)
+            if sc > 0:
+                scored_sentences.append((sc, clean_s, c))
+
+    if not scored_sentences:
+        return (
+            "No matching answer was found in your uploaded documents for this question (offline search mode).",
+            [],
+        )
+
+    scored_sentences.sort(key=lambda x: x[0], reverse=True)
+    top_hits = scored_sentences[:3]
 
     lines = [
-        f"Showing closest matching passages from your stored documents ({reason}).",
+        "**Direct answer from your documents** *(offline extractive mode)*:",
         "",
     ]
+    seen_chunks = set()
     citations: List[ChatCitation] = []
-    for c in chosen:
-        preview = _clean_excerpt(c["content"], max_len=240)
-        lines.append(f"- **[{c['document_title']} | Section {c['chunk_index'] + 1}]** {preview}")
-        citations.append(
-            ChatCitation(
-                document_id=c["document_id"],
-                document_title=c["document_title"],
-                chunk_index=c["chunk_index"],
-                excerpt=_clean_excerpt(c["content"], max_len=140),
+    for _, sent_text, c in top_hits:
+        lines.append(f"- {sent_text} **[{c['document_title']} | Section {c['chunk_index'] + 1}]**")
+        cid = (c["document_id"], c["chunk_index"])
+        if cid not in seen_chunks:
+            seen_chunks.add(cid)
+            citations.append(
+                ChatCitation(
+                    document_id=c["document_id"],
+                    document_title=c["document_title"],
+                    chunk_index=c["chunk_index"],
+                    excerpt=_clean_excerpt(c["content"], max_len=140),
+                )
             )
-        )
     return "\n".join(lines), citations
 
 
@@ -403,7 +486,7 @@ async def ask_chat(payload: ChatRequest) -> ChatResponse:
     try:
         answer_text, provider_used = await _router.generate(prompt, ui_keys=payload.api_keys)
     except (NoAIKeysError, AllProvidersFailedError) as exc:
-        fallback_answer, fallback_citations = _build_local_chat_fallback(chunks, str(exc))
+        fallback_answer, fallback_citations = _build_local_chat_fallback(payload.question, chunks, str(exc))
         return ChatResponse(
             question=payload.question,
             answer=fallback_answer,

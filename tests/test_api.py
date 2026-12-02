@@ -238,6 +238,15 @@ def test_grounded_chat_citations_refusal_and_fallback(
     fb_body = fb_chat.json()
     assert fb_body["mode"] == "fallback_no_ai"
     assert "Alpha Rover" in fb_body["answer"]
+
+    # Zero-key fallback on unrelated question cleanly reports no match (empty citations)
+    fb_miss = client.post(
+        "/chat/ask",
+        json={"question": "Who won the 1998 World Cup?", "document_id": doc["id"]},
+    )
+    assert fb_miss.status_code == 200
+    assert "No matching answer" in fb_miss.json()["answer"]
+    assert fb_miss.json()["citations"] == []
     assert len(fb_body["citations"]) >= 1
 
     async def mock_generate(prompt: str, ui_keys=None):
