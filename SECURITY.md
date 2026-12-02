@@ -12,7 +12,8 @@ Please do not open a public GitHub issue for security vulnerabilities. Report is
 
 ## Security & Privacy Practices
 
-- **Local storage**: Documents, text chunks, FTS5 indexes, and fact-check reports are stored locally in `data/mindvault.db` (SQLite).
-- **API keys**: Keys are stored either in your local git-ignored `.env` file or in browser `localStorage` when entered in the UI Settings modal. Keys are sent only to `http://127.0.0.1:8765` and the AI provider you configured.
-- **External requests**: Outbound HTTP calls occur only when you run a fact-check (optional Wikipedia REST API summary lookup + configured AI provider) or send a chat message (configured AI provider).
-- **Upload limits & validation**: Only `.pdf`, `.txt`, and `.md` files up to 25 MB are accepted on `/documents/upload`.
+- **Local storage:** Documents, text chunks, FTS5 indexes, and verification reports are stored locally in `data/mindvault.db` (SQLite WAL).
+- **BYOK API key handling:** Keys are stored either in your git-ignored `.env` file or in browser `localStorage` when entered in the UI. Keys in the UI are masked by default, checked for provider prefix mismatches, kept on loopback (`http://127.0.0.1:8765`), and forwarded only to the AI provider endpoints you configured.
+- **External requests & domain filtering:** Outbound HTTP requests occur only when running verification (domain-prioritized lookups to PubMed, OpenAlex, arXiv, DuckDuckGo Instant Answer, Wikipedia with `User-Agent: MindVault/1.0`, excluding social media and video domains) or sending AI prompts to configured providers.
+- **Upload limits & XSS safety:** Only `.pdf`, `.txt`, and `.md` files up to **100 MB** are accepted on `/documents/upload`. AI responses and search highlights are rendered cleanly via React JSX without `dangerouslySetInnerHTML`.
+- **CORS & CSP:** Backend CORS restricts origins to local Vite/Tauri origins, and `tauri.conf.json` enforces a strict Content Security Policy.

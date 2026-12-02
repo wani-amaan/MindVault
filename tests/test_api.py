@@ -296,3 +296,50 @@ def test_ai_test_keys_endpoint(
     assert ok_res.status_code == 200
     assert ok_res.json()["status"] == "ok"
     assert ok_res.json()["provider"] == "openrouter (key #1)"
+
+
+def test_large_pasted_document_multi_window_fact_check(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # > 25,000 chars triggers 2 fact-check windows without truncation
+    big_text = ("This engineering benchmark measures latency at 12 ms per request. " * 450).strip()
+    assert len(big_text) > 25000
+
+    res = client.post(
+        "/documents/text",
+        json={"title": "Large Pasted Paper", "content": big_text},
+    )
+    assert res.status_code == 201
+    doc_id = res.json()["id"]
+
+    async def mock_gather(title: str, text: str, max_sources: int = 6):
+        return DocumentDomain.ENGINEERING_SCIENCE, []
+
+    calls = 0
+
+    async def mock_generate(prompt: str, ui_keys=None):
+        nonlocal calls
+        calls += 1
+        return json.dumps({
+            "summary": f"Window {calls} checked.",
+            "internal_conflicts": [],
+            "factual_checks": [
+                {
+                    "claim": f"Benchmark window {calls} claim",
+                    "quote": "latency at 12 ms",
+                    "status": "SUPPORTED",
+                    "explanation": "Consistent across section.",
+                }
+            ],
+        }), "gemini (key #1)"
+
+    monkeypatch.setattr(fact_checker_mod, "gather_authoritative_sources", mock_gather)
+    monkeypatch.setattr(main_mod._router, "generate", mock_generate)
+
+    fc = client.post(
+        f"/documents/{doc_id}/fact-check",
+        json={"api_keys": {"gemini_keys": ["k1"], "groq_keys": [], "openrouter_keys": []}},
+    )
+    assert fc.status_code == 200
+    assert calls == 2
+    assert len(fc.json()["factual_checks"]) == 2

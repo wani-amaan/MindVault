@@ -1,21 +1,48 @@
 # MindVault
 
-MindVault (`v1.0.0`) is a lightweight, local-first desktop and web app for reading documents, checking them for factual accuracy and internal inconsistencies, and chatting with them using your own free-tier AI API keys.
+MindVault (`v1.0.0`) is a lightweight, local-first desktop and web workspace for reading documents, checking them for internal contradictions and factual accuracy against authoritative references, and chatting with them using strict section citations.
 
-## What MindVault Does
+---
 
-1. **Upload Documents & Paste Text**: Import `.pdf` (parsed with PyMuPDF), `.txt`, or `.md` files via drag-and-drop or file picker, or paste study notes directly.
-2. **Document Reader & FTS5 Search**: Split documents into readable chunks stored locally in SQLite (`data/mindvault.db`) and search across them using SQLite FTS5 full-text search.
-3. **AI Fact-Checker & Inconsistency Flagger**: Extract key claims from a document, detect conflicting numbers/dates/statements within or across your uploaded documents, optionally cross-check entities against the Wikipedia REST API when online, and save reports locally.
-4. **Grounded Document AI Chat**: Ask questions scoped to one document or all uploaded documents. Answers use retrieved chunks and cite `[Document Title | Chunk #]`.
-5. **Multi-Provider Free Key Router**: Supports **Google Gemini**, **Groq**, and **OpenRouter** free tiers, with support for multiple keys per provider (via `.env` or the in-app **API Keys** modal) and automatic rotation if a key hits a rate limit (HTTP 429) or fails.
+## Core Capabilities
+
+1. **Minimalist Welcome & Editorial Workspace**
+   - Clean, distraction-free welcome view with Light and Dark themes persisted in `localStorage`.
+   - Responsive Tauri v2 desktop window (`980x660`, resizable down to narrow layouts) or standard browser mode.
+
+2. **Document & Note Ingestion (Up to 100 MB)**
+   - Drag-and-drop or upload `.pdf` (parsed page-by-page with PyMuPDF), `.txt`, and `.md` files up to **100 MB**.
+   - Paste long essays, articles, or study notes with a live character and word counter.
+   - Automatic SHA-256 deduplication and paragraph-aware chunking (~900 chars per section) stored in SQLite WAL (`data/mindvault.db`).
+
+3. **Reader & Full-Text Search**
+   - Side-by-side full document view (with word count) and numbered section breakdown with page numbers.
+   - Instant keyword search powered by **SQLite FTS5** (`porter unicode61` stemmer + BM25 ranking) with inline keyword highlighting.
+
+4. **Two-Column Verification & Domain-Prioritized Fact-Checker**
+   - Automatically detects document domain (`Law & Governance`, `Medicine & Health`, `Engineering & Science`, or `General Reference`).
+   - Queries public institutional and scholarly APIs first (**PubMed**, **OpenAlex**, **arXiv**, official `.gov`/`.edu` references) ahead of **Wikipedia**, while filtering out social media and video sites.
+   - Separates findings cleanly into two columns:
+     1. **Internal & Cross-Document Conflicts** (contradicting budgets, dates, or figures within or across uploaded documents).
+     2. **External Factual Checks** (filterable by `Inconsistent`, `Supported`, `Unverified`, with clickable source links).
+   - Supports multi-window analysis up to **100,000 characters** and exports structured Markdown reports to your `Downloads` folder (and clipboard).
+
+5. **Grounded Document Chat**
+   - Scoped to a single document or your entire library.
+   - Answers strictly from retrieved sections with collapsible `Sources (N)` citations.
+   - Automatically suppresses unrelated citations when the documents do not cover the question.
+
+6. **Unlimited BYOK Multi-Provider Routing + Zero-Key Fallback**
+   - Supports **Google Gemini**, **Groq**, and **OpenRouter** (both free and paid tiers) with unlimited comma- or newline-separated keys.
+   - UI keys are prioritized first, followed by `.env` keys, with automatic model fallbacks, key-box prefix warnings, and temporary cooldowns on rate-limited or invalid keys.
+   - **No-Error Fallback Mode:** If no keys are provided or all providers fail, Fact-Check runs deterministic local numerical conflict detection + live authoritative reference lookup, and Document Chat returns the closest matching passages from your library instead of crashing.
 
 ---
 
 ## Tech Stack
 
-- **Backend**: Python 3.12+, FastAPI, Uvicorn, SQLite (`aiosqlite` + FTS5), PyMuPDF, `httpx`
-- **Frontend**: React 19, TypeScript, Vite, Tauri v2 desktop window
+- **Backend:** Python 3.12+, FastAPI, Uvicorn, SQLite (`aiosqlite` + FTS5), PyMuPDF, `httpx`, `python-dotenv`
+- **Frontend:** React 19, TypeScript, Vite, Tauri v2 (`src-tauri`)
 
 ---
 
@@ -23,7 +50,7 @@ MindVault (`v1.0.0`) is a lightweight, local-first desktop and web app for readi
 
 - **Python** 3.12+
 - **Node.js** 20+
-- **Rust** (required only if launching the Tauri desktop window via `npm run tauri dev`)
+- **Rust** (stable toolchain, required only for the Tauri desktop window)
 
 ---
 
@@ -38,7 +65,7 @@ cd MindVault
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
 
-# 3. Install Python dependencies (and dev test tools)
+# 3. Install Python dependencies (and test tools)
 pip install -e ".[dev]"
 
 # 4. Install frontend dependencies
@@ -47,76 +74,83 @@ npm ci
 cd ..
 ```
 
-### Flexible API Key Setup (UI for Users, `.env` for Developers)
+### API Key Configuration (UI for Users, `.env` for Developers)
 
-MindVault supports two seamless ways to supply free-tier keys (and automatically falls back across all keys if one hits a rate limit):
+MindVault supports two flexible ways to provide API keys (and merges both automatically, checking UI keys first):
 
-- **For Normal Users & Testers (In-App UI ? No file editing needed):**
-  Click **API Keys** in the sidebar and paste one or more keys (comma- or newline-separated) for Gemini, Groq, or OpenRouter. Keys stay in your browser `localStorage` and work immediately.
-- **For Developers (`.env` File ? Auto-loaded on startup):**
+- **In-App UI (Recommended for Users & Testers):**
+  Click **API Keys** in the sidebar and paste one or more keys per provider (Gemini `AIza...`, Groq `gsk_...`, OpenRouter `sk-or-...`). Keys are masked by default, stored only in browser `localStorage`, and verified with **Test Connection**.
+- **`.env` File (Recommended for Developers):**
   ```powershell
   Copy-Item .env.example .env
   ```
-  Add one or multiple comma-separated keys (`GEMINI_API_KEYS`, `GROQ_API_KEYS`, `OPENROUTER_API_KEYS`, or single `*_API_KEY` variables). `python-dotenv` loads them automatically at backend startup.
+  Add comma-separated keys under `GEMINI_API_KEYS`, `GROQ_API_KEYS`, or `OPENROUTER_API_KEYS` (or single `*_API_KEY` variables).
 
-> Without any API keys, document upload, reading, and SQLite FTS5 search still work completely offline. Fact-checking and AI chat will prompt you to add a free API key.
+> Without any API keys, document ingestion, reading, FTS5 search, local conflict scanning, public reference retrieval, and excerpt-based chat all continue to work without errors.
 
 ---
 
 ## Running MindVault
 
 **Quick Launch (Windows - 1 Click):**
-Double-click `start_mindvault.bat` in the project root to start both the backend and desktop window together.
+Double-click `start_mindvault.bat` in the repository root to start both the FastAPI backend and the Tauri desktop window (closing the window stops the backend automatically).
 
-Or open two terminals from the repository root:
+**Or run manually in two terminals:**
 
-**Terminal 1 — Start the FastAPI Backend (`http://127.0.0.1:8765`)**
+Terminal 1 - Backend (`http://127.0.0.1:8765`):
 ```powershell
 .\.venv\Scripts\Activate.ps1
 python -m src.backend.main
 ```
 
-**Terminal 2 — Start the UI**
-
-Option A — Tauri Desktop Window:
+Terminal 2 - Desktop Window (or Browser at `http://localhost:1420`):
 ```powershell
 cd mindvault-ui
 npm run tauri dev
-```
-
-Option B — Browser Dev Server (`http://localhost:1420`, no Rust required):
-```powershell
-cd mindvault-ui
-npm run dev
+# Or for browser-only without Rust:
+# npm run dev
 ```
 
 ---
 
 ## Project Structure
 
-```
+```text
 MindVault/
-├── src/backend/
-│   ├── main.py          # FastAPI routes & startup entrypoint (port 8765)
-│   ├── models.py        # Pydantic request/response schemas
-│   ├── database.py      # SQLite WAL + FTS5 persistence
-│   ├── ingestion.py     # Text, PDF (PyMuPDF), TXT, and MD chunking
-│   ├── ai_router.py     # Multi-provider key rotation (Gemini / Groq / OpenRouter)
-│   └── fact_checker.py  # Claim extraction, conflict flagging & Wikipedia lookup
-├── mindvault-ui/
-│   ├── src/             # React + TypeScript UI and Axios API client
-│   └── src-tauri/       # Tauri v2 desktop wrapper
-├── tests/               # Unit and FastAPI TestClient integration tests
-├── .env.example         # Sample environment variables
-└── pyproject.toml       # Python dependencies & pytest configuration
+??? src/backend/
+?   ??? main.py                  # FastAPI routes, export & startup entrypoint (port 8765)
+?   ??? models.py                # Pydantic v2 request/response schemas
+?   ??? database.py              # SQLite WAL + FTS5 persistence & migrations
+?   ??? ingestion.py             # Text, PDF (PyMuPDF), TXT, and MD chunking
+?   ??? ai_router.py             # Multi-provider key pool, model fallback & cooldowns
+?   ??? authoritative_sources.py # Domain classifier & PubMed/OpenAlex/arXiv/Gov/Wiki fetchers
+?   ??? fact_checker.py          # Two-column verification & zero-key fallback scanner
+??? mindvault-ui/
+?   ??? src/                     # React + TypeScript UI, themes & Axios API client
+?   ??? src-tauri/               # Tauri v2 desktop window configuration
+??? tests/
+?   ??? test_ai_router.py
+?   ??? test_authoritative_sources.py
+?   ??? test_api.py
+??? start_mindvault.bat          # Windows 1-click launcher
+??? .env.example                 # Sample environment variables
+??? pyproject.toml               # Python dependencies & pytest configuration
 ```
 
 ---
 
-## Running Tests & Checks
+## Known Limitations
+
+- **Scanned Image-Only PDFs:** PyMuPDF extracts embedded text; image-only scans without an OCR text layer return an empty-text validation message.
+- **Fact-Check Character Window:** Documents longer than `100,000` characters are checked across the first `100,000` characters (in `20,000`-character windows), while Document Chat searches the entire document.
+- **External Sources:** Authoritative lookups use free public APIs (PubMed, OpenAlex, arXiv, DuckDuckGo Instant Answer, Wikipedia) without requiring paid search API keys, so paywalled full-text articles are not retrieved.
+
+---
+
+## Running Tests & Build Checks
 
 ```powershell
-# Backend unit + API integration tests
+# Backend unit & FastAPI TestClient integration tests (15 tests)
 pytest tests/ -v
 
 # Frontend TypeScript & Vite build check
@@ -129,6 +163,12 @@ cd mindvault-ui/src-tauri
 cargo check
 cd ../..
 ```
+
+---
+
+## Developer
+
+**AMAAN QAYUM WANI. **
 
 ---
 

@@ -125,7 +125,7 @@ def _extract_years(sentence: str) -> set[str]:
 
 def detect_local_internal_conflicts(doc_text: str) -> List[FactCheckClaimItem]:
     """Deterministic fallback scanner for conflicting numbers on overlapping subjects."""
-    sentences = _extract_sentences(doc_text)[:80]
+    sentences = _extract_sentences(doc_text)[:500]
     conflicts: List[FactCheckClaimItem] = []
     seen_pairs = set()
 
@@ -272,7 +272,13 @@ class DocumentFactChecker:
         title = doc["title"]
         raw_text = doc["raw_text"]
 
-        doc_excerpt = raw_text[:12000]
+        capped_text = raw_text[:100000]
+        window_size = 20000
+        windows = [
+            capped_text[i : i + window_size]
+            for i in range(0, len(capped_text), window_size)
+        ] or [capped_text]
+
         other_docs = await self.db.get_other_documents_context(exclude_doc_id=doc_id, limit=4)
         other_docs_str = (
             "\n\n".join(f"[{d['title']}]\n{d['excerpt']}" for d in other_docs)
@@ -280,7 +286,7 @@ class DocumentFactChecker:
             else "(None)"
         )
 
-        domain, sources = await gather_authoritative_sources(title, doc_excerpt, max_sources=6)
+        domain, sources = await gather_authoritative_sources(title, capped_text[:12000], max_sources=6)
         source_map = {s.url: s for s in sources}
 
         sources_str = (
@@ -292,49 +298,76 @@ class DocumentFactChecker:
             else "(Offline or no external institutional/reference records retrieved)"
         )
 
-        prompt = FACT_CHECK_PROMPT.format(
-            domain=domain.value,
-            title=title,
-            doc_text=doc_excerpt,
-            other_docs=other_docs_str,
-            sources_context=sources_str,
-        )
+        all_internal: List[FactCheckClaimItem] = []
+        all_factual: List[FactCheckClaimItem] = []
+        summaries: List[str] = []
+        provider_used = ""
+        last_error: Optional[Exception] = None
 
-        try:
-            raw_ai_output, provider_used = await self.router.generate(prompt, ui_keys=ui_keys)
-            parsed = _parse_fact_check_json(raw_ai_output)
-        except (NoAIKeysError, AllProvidersFailedError, json.JSONDecodeError) as exc:
+        for idx, win_text in enumerate(windows, start=1):
+            win_label = f"{title} (Part {idx}/{len(windows)})" if len(windows) > 1 else title
+            prompt = FACT_CHECK_PROMPT.format(
+                domain=domain.value,
+                title=win_label,
+                doc_text=win_text,
+                other_docs=other_docs_str,
+                sources_context=sources_str,
+            )
+            try:
+                raw_ai_output, used = await self.router.generate(prompt, ui_keys=ui_keys)
+                parsed = _parse_fact_check_json(raw_ai_output)
+                provider_used = used
+            except (NoAIKeysError, AllProvidersFailedError, json.JSONDecodeError) as exc:
+                last_error = exc
+                if idx == 1:
+                    break
+                continue
+
+            s_part = str(parsed.get("summary") or "").strip()
+            if s_part:
+                summaries.append(s_part)
+
+            raw_internal = parsed.get("internal_conflicts")
+            raw_factual = parsed.get("factual_checks")
+            if raw_internal is None and raw_factual is None and parsed.get("items"):
+                all_legacy = self._parse_claim_list(
+                    parsed.get("items") or [], FactCheckStatus.UNVERIFIED, source_map
+                )
+                all_internal.extend(i for i in all_legacy if i.status == FactCheckStatus.INTERNAL_CONFLICT)
+                all_factual.extend(i for i in all_legacy if i.status != FactCheckStatus.INTERNAL_CONFLICT)
+            else:
+                all_internal.extend(
+                    self._parse_claim_list(raw_internal or [], FactCheckStatus.INTERNAL_CONFLICT, source_map)
+                )
+                all_factual.extend(
+                    self._parse_claim_list(raw_factual or [], FactCheckStatus.UNVERIFIED, source_map)
+                )
+
+        if not provider_used:
             report = self._build_no_ai_fallback_report(
                 doc_id=doc_id,
                 raw_text=raw_text,
                 domain=domain,
                 sources=sources,
-                reason=str(exc),
+                reason=str(last_error or "No AI response"),
             )
             await self.db.save_fact_check(report)
             return report
 
-        summary = str(parsed.get("summary") or "Fact-check completed.").strip()
-        raw_internal = parsed.get("internal_conflicts")
-        raw_factual = parsed.get("factual_checks")
+        # Deduplicate across windows by normalized claim text
+        def _dedup(items: List[FactCheckClaimItem]) -> List[FactCheckClaimItem]:
+            seen = set()
+            out: List[FactCheckClaimItem] = []
+            for item in items:
+                key = item.claim.lower().strip()
+                if key not in seen:
+                    seen.add(key)
+                    out.append(item)
+            return out
 
-        if raw_internal is None and raw_factual is None and parsed.get("items"):
-            all_legacy = self._parse_claim_list(
-                parsed.get("items") or [], FactCheckStatus.UNVERIFIED, source_map
-            )
-            internal_conflicts = [
-                i for i in all_legacy if i.status == FactCheckStatus.INTERNAL_CONFLICT
-            ]
-            factual_checks = [
-                i for i in all_legacy if i.status != FactCheckStatus.INTERNAL_CONFLICT
-            ]
-        else:
-            internal_conflicts = self._parse_claim_list(
-                raw_internal or [], FactCheckStatus.INTERNAL_CONFLICT, source_map
-            )
-            factual_checks = self._parse_claim_list(
-                raw_factual or [], FactCheckStatus.UNVERIFIED, source_map
-            )
+        internal_conflicts = _dedup(all_internal)
+        factual_checks = _dedup(all_factual)
+        summary = " ".join(summaries) if summaries else "Fact-check completed."
 
         wiki_compat = [
             {"title": s.title, "url": s.url, "extract": s.extract}

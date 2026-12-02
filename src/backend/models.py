@@ -48,7 +48,7 @@ class ProviderKeys(BaseModel):
 
 
 class TextIngestRequest(BaseModel):
-    title: str = Field(..., min_length=1, max_length=250)
+    title: str = Field(..., min_length=1, max_length=500)
     content: str = Field(..., min_length=1)
 
 
