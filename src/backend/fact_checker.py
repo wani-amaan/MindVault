@@ -1,51 +1,67 @@
 """
-fact_checker.py - AI Document Fact-Checker & Inconsistency Flagger
-Extracts claims, detects internal/cross-document conflicts, cross-checks Wikipedia,
-and saves reports in SQLite.
+fact_checker.py - Domain-Prioritized Fact-Checker & Inconsistency Flagger
+Separates internal/cross-document conflicts from external factual checks,
+prioritizes institutional sources over general encyclopedias, and falls back
+gracefully when API keys fail or are missing.
 """
 from __future__ import annotations
 
 import json
 import re
-import urllib.parse
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
-import httpx
-
-from src.backend.ai_router import MultiProviderAIRouter
+from src.backend.ai_router import (
+    AllProvidersFailedError,
+    MultiProviderAIRouter,
+    NoAIKeysError,
+)
+from src.backend.authoritative_sources import gather_authoritative_sources
 from src.backend.database import DatabaseEngine
 from src.backend.models import (
+    AuthoritativeSource,
+    DocumentDomain,
     FactCheckClaimItem,
     FactCheckReport,
     FactCheckStatus,
     ProviderKeys,
 )
 
-WIKI_USER_AGENT = "MindVault/1.0"
+FACT_CHECK_PROMPT = """You are a rigorous fact-checker and consistency auditor.
 
-FACT_CHECK_PROMPT = """You are a careful, honest document fact-checker and inconsistency detector.
+Analyze the TARGET DOCUMENT below.
+You MUST separate findings into two clear categories:
+1. "internal_conflicts": Contradictions, conflicting numbers, dates, budgets, or incompatible statements inside the target document OR between the target document and OTHER UPLOADED DOCUMENTS.
+2. "factual_checks": External factual verification of claims against established knowledge and the AUTHORITATIVE SOURCES provided below.
 
-Analyze the TARGET DOCUMENT below. Also check if anything in it contradicts the OTHER UPLOADED DOCUMENTS or the WIKIPEDIA CONTEXT provided.
+SOURCE AUTHORITY RULES (STRICT):
+- Detected document domain: {domain}
+- ALWAYS give top priority to [TIER_1_INSTITUTIONAL] sources (official government/courts/parliament, PubMed, OpenAlex, arXiv, peer-reviewed or official standards) over [TIER_2_REFERENCE] (Wikipedia).
+- NEVER rely on social media, blogs, or YouTube.
+- If authoritative evidence is absent or uncertain, mark status as "UNVERIFIED" instead of guessing.
+- Only include a source_url if it comes directly from the AUTHORITATIVE SOURCES below.
 
-Return ONLY valid JSON (no markdown fences if possible, or a single ```json block) with this exact structure:
+Return ONLY valid JSON with this exact structure:
 {{
-  "summary": "Brief 1-3 sentence overall assessment of factual accuracy and internal consistency.",
-  "items": [
+  "summary": "Brief 1-3 sentence overall assessment.",
+  "internal_conflicts": [
     {{
-      "claim": "Concise statement of the factual claim",
+      "claim": "Concise description of the internal or cross-document contradiction",
       "quote": "Short exact quote from the target document",
-      "status": "SUPPORTED | FACTUALLY_INCONSISTENT | INTERNAL_CONFLICT | UNVERIFIED",
-      "explanation": "Clear, specific reason why it is supported, inaccurate, or conflicting (cite contradicting numbers/dates or Wikipedia context if relevant).",
-      "source_url": "Optional Wikipedia URL from the provided context or null"
+      "status": "INTERNAL_CONFLICT",
+      "explanation": "Clearly state both conflicting figures, dates, or statements."
+    }}
+  ],
+  "factual_checks": [
+    {{
+      "claim": "Concise factual claim from the document",
+      "quote": "Short exact quote from the target document",
+      "status": "SUPPORTED | FACTUALLY_INCONSISTENT | UNVERIFIED",
+      "explanation": "Clear explanation citing the authoritative source or established domain facts.",
+      "source_url": "URL from AUTHORITATIVE SOURCES or null",
+      "source_name": "Name of source or null"
     }}
   ]
 }}
-
-Rules:
-- Status MUST be one of: SUPPORTED, FACTUALLY_INCONSISTENT, INTERNAL_CONFLICT, UNVERIFIED.
-- Use INTERNAL_CONFLICT when numbers, dates, or statements contradict each other inside the document or against OTHER UPLOADED DOCUMENTS.
-- Use FACTUALLY_INCONSISTENT when a claim is demonstrably false against established facts or Wikipedia context.
-- Extract 3 to 10 key claims depending on document length.
 
 TARGET DOCUMENT TITLE: {title}
 TARGET DOCUMENT TEXT:
@@ -54,61 +70,18 @@ TARGET DOCUMENT TEXT:
 OTHER UPLOADED DOCUMENTS (for cross-document consistency):
 {other_docs}
 
-WIKIPEDIA CONTEXT (online reference):
-{wiki_context}
+AUTHORITATIVE SOURCES (ranked Tier 1 Institutional -> Tier 2 Reference):
+{sources_context}
 """
 
-
-def _extract_candidate_entities(text: str, title: str, limit: int = 3) -> List[str]:
-    """Extracts up to `limit` capitalized entity/topic phrases for Wikipedia lookup."""
-    candidates: List[str] = []
-    # Check capitalized multi-word or single proper nouns (skip sentence starters when possible)
-    matches = re.findall(r"\b([A-Z][a-zA-Z0-9-]+(?:\s+[A-Z][a-zA-Z0-9-]+){0,2})\b", text)
-    stop = {"The", "This", "That", "These", "Those", "There", "However", "In", "On", "At", "For", "And", "But"}
-    for m in matches:
-        clean = m.strip()
-        if clean not in stop and len(clean) >= 3 and clean not in candidates:
-            candidates.append(clean)
-        if len(candidates) >= limit:
-            break
-    if not candidates and title:
-        clean_title = re.sub(r"\.[a-zA-Z0-9]+$", "", title).strip()
-        if clean_title:
-            candidates.append(clean_title)
-    return candidates[:limit]
-
-
-async def fetch_wikipedia_context(entities: List[str]) -> List[Dict[str, str]]:
-    """Fetches concise Wikipedia summaries asynchronously; degrades gracefully offline."""
-    results: List[Dict[str, str]] = []
-    if not entities:
-        return results
-
-    headers = {"User-Agent": WIKI_USER_AGENT}
-    async with httpx.AsyncClient(timeout=4.0, headers=headers) as client:
-        for entity in entities:
-            slug = urllib.parse.quote(entity.replace(" ", "_"))
-            url = f"https://en.wikipedia.org/api/rest_v1/page/summary/{slug}"
-            try:
-                resp = await client.get(url)
-                if resp.status_code == 200:
-                    data = resp.json()
-                    extract = (data.get("extract") or "").strip()
-                    if extract:
-                        page_url = (
-                            data.get("content_urls", {}).get("desktop", {}).get("page")
-                            or f"https://en.wikipedia.org/wiki/{slug}"
-                        )
-                        results.append(
-                            {
-                                "title": data.get("title", entity),
-                                "url": page_url,
-                                "extract": extract[:600],
-                            }
-                        )
-            except Exception:
-                continue
-    return results
+_STOPWORDS = {
+    "about", "above", "after", "again", "against", "also", "among", "another",
+    "because", "before", "being", "between", "could", "during", "first",
+    "found", "from", "have", "having", "however", "into", "later", "other",
+    "same", "should", "since", "some", "such", "than", "that", "their",
+    "there", "these", "they", "this", "those", "through", "under", "until",
+    "very", "were", "what", "when", "where", "which", "while", "with", "would",
+}
 
 
 def _parse_fact_check_json(raw_text: str) -> Dict[str, Any]:
@@ -124,10 +97,173 @@ def _parse_fact_check_json(raw_text: str) -> Dict[str, Any]:
     return json.loads(cleaned)
 
 
+def _extract_sentences(text: str) -> List[str]:
+    raw = re.split(r"(?<=[.!?])\s+|\n+", text.strip())
+    return [s.strip() for s in raw if len(s.strip()) >= 12]
+
+
+def _content_tokens(sentence: str) -> set[str]:
+    words = re.findall(r"[a-z]{4,}", sentence.lower())
+    return {w for w in words if w not in _STOPWORDS}
+
+
+def _extract_non_year_numbers(sentence: str) -> List[str]:
+    matches = re.findall(r"(?:\$|\u20ac|\u00a3)?\b\d[\d,]*(?:\.\d+)?%?\b", sentence)
+    nums: List[str] = []
+    for m in matches:
+        raw_num = m.lstrip("$\u20ac\u00a3").rstrip("%").replace(",", "")
+        if re.fullmatch(r"(?:19|20)\d{2}", raw_num):
+            continue
+        if m not in nums:
+            nums.append(m)
+    return nums
+
+
+def _extract_years(sentence: str) -> set[str]:
+    return set(re.findall(r"\b(?:19|20)\d{2}\b", sentence))
+
+
+def detect_local_internal_conflicts(doc_text: str) -> List[FactCheckClaimItem]:
+    """Deterministic fallback scanner for conflicting numbers on overlapping subjects."""
+    sentences = _extract_sentences(doc_text)[:80]
+    conflicts: List[FactCheckClaimItem] = []
+    seen_pairs = set()
+
+    for i in range(len(sentences)):
+        s1 = sentences[i]
+        tok1 = _content_tokens(s1)
+        nums1 = _extract_non_year_numbers(s1)
+        yrs1 = _extract_years(s1)
+        if not nums1 or len(tok1) < 2:
+            continue
+
+        for j in range(i + 1, len(sentences)):
+            s2 = sentences[j]
+            tok2 = _content_tokens(s2)
+            nums2 = _extract_non_year_numbers(s2)
+            yrs2 = _extract_years(s2)
+            if not nums2:
+                continue
+
+            overlap = tok1 & tok2
+            if len(overlap) < 2:
+                continue
+
+            # If both sentences explicitly mention different years, skip (likely evolution over time)
+            if yrs1 and yrs2 and not (yrs1 & yrs2):
+                continue
+
+            if set(nums1) != set(nums2):
+                pair_key = (s1[:80], s2[:80])
+                if pair_key in seen_pairs:
+                    continue
+                seen_pairs.add(pair_key)
+                conflicts.append(
+                    FactCheckClaimItem(
+                        claim=f"Conflicting figures ({', '.join(nums1)} vs {', '.join(nums2)}) for shared topic ({', '.join(sorted(overlap)[:3])})",
+                        quote=f"{s1} | {s2}"[:240],
+                        status=FactCheckStatus.INTERNAL_CONFLICT,
+                        explanation=(
+                            f"Local consistency check found differing values ({', '.join(nums1)} vs {', '.join(nums2)}) "
+                            f"within the same context."
+                        ),
+                    )
+                )
+    return conflicts
+
+
 class DocumentFactChecker:
     def __init__(self, db: DatabaseEngine, router: Optional[MultiProviderAIRouter] = None) -> None:
         self.db = db
         self.router = router or MultiProviderAIRouter()
+
+    def _parse_claim_list(
+        self,
+        raw_list: List[Dict[str, Any]],
+        default_status: FactCheckStatus,
+        source_map: Dict[str, AuthoritativeSource],
+    ) -> List[FactCheckClaimItem]:
+        parsed: List[FactCheckClaimItem] = []
+        for raw_item in raw_list:
+            raw_status = str(raw_item.get("status", default_status.value)).upper().strip()
+            try:
+                status = FactCheckStatus(raw_status)
+            except ValueError:
+                status = default_status
+
+            url = raw_item.get("source_url") or None
+            matched_src = source_map.get(url) if url else None
+            parsed.append(
+                FactCheckClaimItem(
+                    claim=str(raw_item.get("claim", "")).strip() or "Unnamed claim",
+                    quote=str(raw_item.get("quote", "")).strip(),
+                    status=status,
+                    explanation=str(raw_item.get("explanation", "")).strip(),
+                    source_url=url,
+                    source_name=raw_item.get("source_name") or (matched_src.source_name if matched_src else None),
+                    authority_tier=matched_src.authority_tier if matched_src else None,
+                )
+            )
+        return parsed
+
+    def _build_no_ai_fallback_report(
+        self,
+        doc_id: str,
+        raw_text: str,
+        domain: DocumentDomain,
+        sources: List[AuthoritativeSource],
+        reason: str,
+    ) -> FactCheckReport:
+        internal_conflicts = detect_local_internal_conflicts(raw_text)
+        factual_checks: List[FactCheckClaimItem] = []
+
+        for src in sources:
+            factual_checks.append(
+                FactCheckClaimItem(
+                    claim=f"Reference retrieved from {src.source_name}: {src.title}",
+                    quote="",
+                    status=FactCheckStatus.UNVERIFIED,
+                    explanation=src.extract,
+                    source_url=src.url,
+                    source_name=src.source_name,
+                    authority_tier=src.authority_tier,
+                )
+            )
+
+        if not factual_checks:
+            factual_checks.append(
+                FactCheckClaimItem(
+                    claim="External verification unavailable without AI keys or network reachability",
+                    quote="",
+                    status=FactCheckStatus.UNVERIFIED,
+                    explanation="Add a working Gemini, Groq, or OpenRouter key in API Keys (or check internet access) for full claim verification.",
+                )
+            )
+
+        summary = (
+            f"Reference Fallback Mode ({domain.value}): {len(internal_conflicts)} potential internal "
+            f"numerical conflict(s) detected locally and {len(sources)} external reference(s) retrieved."
+        )
+
+        wiki_compat = [
+            {"title": s.title, "url": s.url, "extract": s.extract}
+            for s in sources
+            if s.source_name == "Wikipedia"
+        ]
+
+        return FactCheckReport(
+            document_id=doc_id,
+            summary=summary,
+            provider_used="reference-fallback (no AI)",
+            domain_detected=domain.value,
+            mode="fallback_no_ai",
+            status_note=reason,
+            internal_conflicts=internal_conflicts,
+            factual_checks=factual_checks,
+            items=[*internal_conflicts, *factual_checks],
+            sources=sources,
+            wikipedia_sources=wiki_compat,
+        )
 
     async def run_fact_check(
         self, doc: Dict[str, Any], ui_keys: Optional[ProviderKeys] = None
@@ -136,7 +272,6 @@ class DocumentFactChecker:
         title = doc["title"]
         raw_text = doc["raw_text"]
 
-        # Cap document text sent to prompt to fit comfortably in free-tier context windows
         doc_excerpt = raw_text[:12000]
         other_docs = await self.db.get_other_documents_context(exclude_doc_id=doc_id, limit=4)
         other_docs_str = (
@@ -145,50 +280,80 @@ class DocumentFactChecker:
             else "(None)"
         )
 
-        entities = _extract_candidate_entities(doc_excerpt, title, limit=3)
-        wiki_sources = await fetch_wikipedia_context(entities)
-        wiki_str = (
-            "\n\n".join(f"[{w['title']}] ({w['url']}): {w['extract']}" for w in wiki_sources)
-            if wiki_sources
-            else "(Offline or no matching Wikipedia summary found)"
+        domain, sources = await gather_authoritative_sources(title, doc_excerpt, max_sources=6)
+        source_map = {s.url: s for s in sources}
+
+        sources_str = (
+            "\n\n".join(
+                f"[{s.authority_tier} | {s.source_name}] {s.title} ({s.url}): {s.extract}"
+                for s in sources
+            )
+            if sources
+            else "(Offline or no external institutional/reference records retrieved)"
         )
 
         prompt = FACT_CHECK_PROMPT.format(
+            domain=domain.value,
             title=title,
             doc_text=doc_excerpt,
             other_docs=other_docs_str,
-            wiki_context=wiki_str,
+            sources_context=sources_str,
         )
 
-        raw_ai_output, provider_used = await self.router.generate(prompt, ui_keys=ui_keys)
-
-        parsed = _parse_fact_check_json(raw_ai_output)
-        summary = str(parsed.get("summary") or "Fact-check completed.").strip()
-        items: List[FactCheckClaimItem] = []
-
-        for raw_item in parsed.get("items") or []:
-            raw_status = str(raw_item.get("status", "UNVERIFIED")).upper().strip()
-            try:
-                status = FactCheckStatus(raw_status)
-            except ValueError:
-                status = FactCheckStatus.UNVERIFIED
-
-            items.append(
-                FactCheckClaimItem(
-                    claim=str(raw_item.get("claim", "")).strip() or "Unnamed claim",
-                    quote=str(raw_item.get("quote", "")).strip(),
-                    status=status,
-                    explanation=str(raw_item.get("explanation", "")).strip(),
-                    source_url=raw_item.get("source_url") or None,
-                )
+        try:
+            raw_ai_output, provider_used = await self.router.generate(prompt, ui_keys=ui_keys)
+            parsed = _parse_fact_check_json(raw_ai_output)
+        except (NoAIKeysError, AllProvidersFailedError, json.JSONDecodeError) as exc:
+            report = self._build_no_ai_fallback_report(
+                doc_id=doc_id,
+                raw_text=raw_text,
+                domain=domain,
+                sources=sources,
+                reason=str(exc),
             )
+            await self.db.save_fact_check(report)
+            return report
+
+        summary = str(parsed.get("summary") or "Fact-check completed.").strip()
+        raw_internal = parsed.get("internal_conflicts")
+        raw_factual = parsed.get("factual_checks")
+
+        if raw_internal is None and raw_factual is None and parsed.get("items"):
+            all_legacy = self._parse_claim_list(
+                parsed.get("items") or [], FactCheckStatus.UNVERIFIED, source_map
+            )
+            internal_conflicts = [
+                i for i in all_legacy if i.status == FactCheckStatus.INTERNAL_CONFLICT
+            ]
+            factual_checks = [
+                i for i in all_legacy if i.status != FactCheckStatus.INTERNAL_CONFLICT
+            ]
+        else:
+            internal_conflicts = self._parse_claim_list(
+                raw_internal or [], FactCheckStatus.INTERNAL_CONFLICT, source_map
+            )
+            factual_checks = self._parse_claim_list(
+                raw_factual or [], FactCheckStatus.UNVERIFIED, source_map
+            )
+
+        wiki_compat = [
+            {"title": s.title, "url": s.url, "extract": s.extract}
+            for s in sources
+            if s.source_name == "Wikipedia"
+        ]
 
         report = FactCheckReport(
             document_id=doc_id,
             summary=summary,
             provider_used=provider_used,
-            items=items,
-            wikipedia_sources=wiki_sources,
+            domain_detected=domain.value,
+            mode="ai",
+            status_note=None,
+            internal_conflicts=internal_conflicts,
+            factual_checks=factual_checks,
+            items=[*internal_conflicts, *factual_checks],
+            sources=sources,
+            wikipedia_sources=wiki_compat,
         )
         await self.db.save_fact_check(report)
         return report

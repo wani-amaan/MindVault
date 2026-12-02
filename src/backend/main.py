@@ -3,18 +3,18 @@ main.py - MindVault FastAPI Backend (v1.0.0)
 Core endpoints:
   - Health check (GET /)
   - Document & Text Ingestion + Reader (/documents/*)
-  - Document Fact-Checker & Inconsistency Flagger (/documents/{id}/fact-check)
-  - Grounded Document AI Chat (/chat/ask)
+  - Domain-Prioritized Fact-Checker & Export (/documents/{id}/fact-check*)
+  - AI Key Connection Tester (/ai/test-keys)
+  - Grounded Document Chat with Local Excerpt Fallback (/chat/ask)
 """
 from __future__ import annotations
 
 import asyncio
-import json
 import os
 import re
 import tempfile
 from pathlib import Path
-from typing import Annotated, Any, Dict, List, Optional
+from typing import Annotated, Any, Dict, List, Optional, Tuple
 
 import uvicorn
 from dotenv import load_dotenv
@@ -48,7 +48,7 @@ _router = MultiProviderAIRouter()
 
 app = FastAPI(
     title="MindVault API",
-    description="Local-first Document Reader, Fact-Checker & Grounded AI Chat",
+    description="Local-first Document Reader, Fact-Checker & Grounded Chat",
     version="1.0.0",
 )
 
@@ -190,7 +190,7 @@ async def delete_document(doc_id: str) -> Dict[str, Any]:
     return {"deleted": True, "id": doc_id}
 
 
-# --- Fact-Checker & Inconsistency Flagger ---
+# --- Fact-Checker & Export ---
 
 @app.post("/documents/{doc_id}/fact-check", tags=["Fact-Check"])
 async def fact_check_document(
@@ -203,18 +203,8 @@ async def fact_check_document(
 
     checker = DocumentFactChecker(db, _router)
     ui_keys = payload.api_keys if payload else None
-    try:
-        report = await checker.run_fact_check(doc, ui_keys=ui_keys)
-        return report.model_dump()
-    except NoAIKeysError as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
-    except AllProvidersFailedError as exc:
-        raise HTTPException(status_code=502, detail=str(exc))
-    except json.JSONDecodeError:
-        raise HTTPException(
-            status_code=502,
-            detail="AI provider returned malformed JSON for the fact-check report. Please try again.",
-        )
+    report = await checker.run_fact_check(doc, ui_keys=ui_keys)
+    return report.model_dump()
 
 
 @app.get("/documents/{doc_id}/fact-check", tags=["Fact-Check"])
@@ -243,27 +233,47 @@ async def export_fact_check_markdown(doc_id: str) -> Dict[str, Any]:
         f"# Fact-Check Report: {doc['title']}",
         "",
         f"- **Generated:** {report.created_at}",
+        f"- **Domain:** {report.domain_detected}",
+        f"- **Mode:** {report.mode}",
         f"- **Provider:** {report.provider_used}",
         "",
         "## Summary",
         report.summary,
         "",
-        "## Findings",
+        "## 1. Internal & Cross-Document Conflicts",
         "",
     ]
-    for idx, item in enumerate(report.items, start=1):
-        lines.append(f"### {idx}. [{item.status.value}] {item.claim}")
-        if item.quote:
-            lines.append(f'> "{item.quote}"')
-        lines.append(item.explanation)
-        if item.source_url:
-            lines.append(f"Source: {item.source_url}")
-        lines.append("")
 
-    if report.wikipedia_sources:
-        lines.append("## Wikipedia References Checked")
-        for w in report.wikipedia_sources:
-            lines.append(f"- [{w.get('title', 'Reference')}]({w.get('url', '')})")
+    if not report.internal_conflicts:
+        lines.append("No internal or cross-document conflicts detected.")
+        lines.append("")
+    else:
+        for idx, item in enumerate(report.internal_conflicts, start=1):
+            lines.append(f"### {idx}. [{item.status.value}] {item.claim}")
+            if item.quote:
+                lines.append(f'> "{item.quote}"')
+            lines.append(item.explanation)
+            lines.append("")
+
+    lines.extend(["## 2. External Factual Checks", ""])
+    if not report.factual_checks:
+        lines.append("No external factual items recorded.")
+        lines.append("")
+    else:
+        for idx, item in enumerate(report.factual_checks, start=1):
+            lines.append(f"### {idx}. [{item.status.value}] {item.claim}")
+            if item.quote:
+                lines.append(f'> "{item.quote}"')
+            lines.append(item.explanation)
+            if item.source_url:
+                src_label = item.source_name or "Source"
+                lines.append(f"Reference ({src_label}): {item.source_url}")
+            lines.append("")
+
+    if report.sources:
+        lines.append("## Authoritative Sources Checked")
+        for s in report.sources:
+            lines.append(f"- [{s.authority_tier}] [{s.source_name}: {s.title}]({s.url})")
         lines.append("")
 
     markdown = "\n".join(lines)
@@ -290,7 +300,7 @@ async def test_ai_keys(payload: Optional[ProviderKeys] = None) -> Dict[str, Any]
         raise HTTPException(status_code=502, detail=str(exc))
 
 
-# --- Grounded Document AI Chat ---
+# --- Grounded Document Chat ---
 
 CHAT_SYSTEM_PROMPT = """You are MindVault's Grounded Document Assistant.
 
@@ -335,6 +345,31 @@ def _is_refusal_answer(answer: str) -> bool:
     return any(phrase in lowered for phrase in _REFUSAL_PHRASES)
 
 
+def _build_local_chat_fallback(
+    chunks: List[Dict[str, Any]], reason: str
+) -> Tuple[str, List[ChatCitation]]:
+    matched = [c for c in chunks if c.get("rank", 0.0) != 0.0]
+    chosen = matched[:3] if matched else chunks[:2]
+
+    lines = [
+        f"Showing closest matching passages from your stored documents ({reason}).",
+        "",
+    ]
+    citations: List[ChatCitation] = []
+    for c in chosen:
+        preview = _clean_excerpt(c["content"], max_len=240)
+        lines.append(f"- **[{c['document_title']} | Section {c['chunk_index'] + 1}]** {preview}")
+        citations.append(
+            ChatCitation(
+                document_id=c["document_id"],
+                document_title=c["document_title"],
+                chunk_index=c["chunk_index"],
+                excerpt=_clean_excerpt(c["content"], max_len=140),
+            )
+        )
+    return "\n".join(lines), citations
+
+
 @app.post("/chat/ask", tags=["Chat"])
 async def ask_chat(payload: ChatRequest) -> ChatResponse:
     db = await get_db()
@@ -351,6 +386,7 @@ async def ask_chat(payload: ChatRequest) -> ChatResponse:
             question=payload.question,
             answer="No documents have been uploaded yet. Upload or paste a document first to chat with it.",
             provider_used="none",
+            mode="fallback_no_ai",
             citations=[],
         )
 
@@ -365,10 +401,15 @@ async def ask_chat(payload: ChatRequest) -> ChatResponse:
 
     try:
         answer_text, provider_used = await _router.generate(prompt, ui_keys=payload.api_keys)
-    except NoAIKeysError as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
-    except AllProvidersFailedError as exc:
-        raise HTTPException(status_code=502, detail=str(exc))
+    except (NoAIKeysError, AllProvidersFailedError) as exc:
+        fallback_answer, fallback_citations = _build_local_chat_fallback(chunks, str(exc))
+        return ChatResponse(
+            question=payload.question,
+            answer=fallback_answer,
+            provider_used="local-search-fallback",
+            mode="fallback_no_ai",
+            citations=fallback_citations,
+        )
 
     clean_answer = answer_text.strip()
     if _is_refusal_answer(clean_answer):
@@ -390,6 +431,7 @@ async def ask_chat(payload: ChatRequest) -> ChatResponse:
         question=payload.question,
         answer=clean_answer,
         provider_used=provider_used,
+        mode="ai",
         citations=citations,
     )
 

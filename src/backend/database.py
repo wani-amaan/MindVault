@@ -10,10 +10,12 @@ from typing import Any, Dict, List, Optional
 import aiosqlite
 
 from src.backend.models import (
+    AuthoritativeSource,
     ChunkRecord,
     DocumentRecord,
     FactCheckClaimItem,
     FactCheckReport,
+    FactCheckStatus,
 )
 
 SCHEMA_SQL = """
@@ -53,7 +55,13 @@ CREATE TABLE IF NOT EXISTS fact_checks (
     document_id TEXT NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
     summary TEXT NOT NULL,
     provider_used TEXT NOT NULL,
-    items_json TEXT NOT NULL,
+    domain_detected TEXT NOT NULL DEFAULT 'GENERAL',
+    mode TEXT NOT NULL DEFAULT 'ai',
+    status_note TEXT,
+    internal_conflicts_json TEXT NOT NULL DEFAULT '[]',
+    factual_checks_json TEXT NOT NULL DEFAULT '[]',
+    items_json TEXT NOT NULL DEFAULT '[]',
+    sources_json TEXT NOT NULL DEFAULT '[]',
     wikipedia_sources_json TEXT NOT NULL DEFAULT '[]',
     created_at TEXT NOT NULL
 );
@@ -70,6 +78,22 @@ class DatabaseEngine:
     async def initialize(self) -> None:
         async with aiosqlite.connect(self.db_path) as db:
             await db.executescript(SCHEMA_SQL)
+
+            async with db.execute("PRAGMA table_info(fact_checks);") as cursor:
+                existing_cols = {r[1] for r in await cursor.fetchall()}
+
+            migrations = [
+                ("domain_detected", "TEXT NOT NULL DEFAULT 'GENERAL'"),
+                ("mode", "TEXT NOT NULL DEFAULT 'ai'"),
+                ("status_note", "TEXT"),
+                ("internal_conflicts_json", "TEXT NOT NULL DEFAULT '[]'"),
+                ("factual_checks_json", "TEXT NOT NULL DEFAULT '[]'"),
+                ("sources_json", "TEXT NOT NULL DEFAULT '[]'"),
+            ]
+            for col_name, col_def in migrations:
+                if col_name not in existing_cols:
+                    await db.execute(f"ALTER TABLE fact_checks ADD COLUMN {col_name} {col_def};")
+
             await db.commit()
 
     async def get_document_by_hash(self, sha256_hash: str) -> Optional[Dict[str, Any]]:
@@ -213,7 +237,6 @@ class DatabaseEngine:
                 except Exception:
                     rows = []
 
-            # Fallback to sequential chunks if FTS5 had no literal token matches
             if not rows:
                 fb_sql = """
                     SELECT c.id AS chunk_id, c.document_id, d.title AS document_title,
@@ -238,15 +261,25 @@ class DatabaseEngine:
             await db.execute("PRAGMA foreign_keys = ON;")
             await db.execute(
                 """
-                INSERT INTO fact_checks (id, document_id, summary, provider_used, items_json, wikipedia_sources_json, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO fact_checks (
+                    id, document_id, summary, provider_used, domain_detected, mode,
+                    status_note, internal_conflicts_json, factual_checks_json,
+                    items_json, sources_json, wikipedia_sources_json, created_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     report.id,
                     report.document_id,
                     report.summary,
                     report.provider_used,
-                    json.dumps([item.model_dump() for item in report.items]),
+                    report.domain_detected,
+                    report.mode,
+                    report.status_note,
+                    json.dumps([i.model_dump() for i in report.internal_conflicts]),
+                    json.dumps([i.model_dump() for i in report.factual_checks]),
+                    json.dumps([i.model_dump() for i in report.items]),
+                    json.dumps([s.model_dump() for s in report.sources]),
                     json.dumps(report.wikipedia_sources),
                     report.created_at,
                 ),
@@ -270,14 +303,32 @@ class DatabaseEngine:
                 if not row:
                     return None
                 data = dict(row)
-                items_raw = json.loads(data.get("items_json") or "[]")
+                items = [FactCheckClaimItem(**i) for i in json.loads(data.get("items_json") or "[]")]
+                internal_raw = json.loads(data.get("internal_conflicts_json") or "[]")
+                factual_raw = json.loads(data.get("factual_checks_json") or "[]")
+
+                internal_conflicts = [FactCheckClaimItem(**i) for i in internal_raw]
+                factual_checks = [FactCheckClaimItem(**i) for i in factual_raw]
+
+                if not internal_conflicts and not factual_checks and items:
+                    internal_conflicts = [i for i in items if i.status == FactCheckStatus.INTERNAL_CONFLICT]
+                    factual_checks = [i for i in items if i.status != FactCheckStatus.INTERNAL_CONFLICT]
+
+                sources = [AuthoritativeSource(**s) for s in json.loads(data.get("sources_json") or "[]")]
                 wiki_raw = json.loads(data.get("wikipedia_sources_json") or "[]")
+
                 return FactCheckReport(
                     id=data["id"],
                     document_id=data["document_id"],
                     summary=data["summary"],
                     provider_used=data["provider_used"],
-                    items=[FactCheckClaimItem(**i) for i in items_raw],
+                    domain_detected=data.get("domain_detected") or "GENERAL",
+                    mode=data.get("mode") or "ai",
+                    status_note=data.get("status_note"),
+                    internal_conflicts=internal_conflicts,
+                    factual_checks=factual_checks,
+                    items=items or [*internal_conflicts, *factual_checks],
+                    sources=sources,
                     wikipedia_sources=wiki_raw,
                     created_at=data["created_at"],
                 )

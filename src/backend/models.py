@@ -26,6 +26,21 @@ class FactCheckStatus(str, Enum):
     UNVERIFIED = "UNVERIFIED"
 
 
+class DocumentDomain(str, Enum):
+    LAW_POLITICS = "LAW_POLITICS"
+    ENGINEERING_SCIENCE = "ENGINEERING_SCIENCE"
+    MEDICINE_HEALTH = "MEDICINE_HEALTH"
+    GENERAL = "GENERAL"
+
+
+class AuthoritativeSource(BaseModel):
+    title: str
+    url: str
+    extract: str
+    source_name: str
+    authority_tier: str  # "TIER_1_INSTITUTIONAL" | "TIER_2_REFERENCE"
+
+
 class ProviderKeys(BaseModel):
     gemini_keys: List[str] = Field(default_factory=list)
     groq_keys: List[str] = Field(default_factory=list)
@@ -62,6 +77,8 @@ class FactCheckClaimItem(BaseModel):
     status: FactCheckStatus = FactCheckStatus.UNVERIFIED
     explanation: str
     source_url: Optional[str] = None
+    source_name: Optional[str] = None
+    authority_tier: Optional[str] = None
 
 
 class FactCheckRequest(BaseModel):
@@ -73,7 +90,13 @@ class FactCheckReport(BaseModel):
     document_id: str
     summary: str
     provider_used: str
+    domain_detected: str = DocumentDomain.GENERAL.value
+    mode: str = "ai"  # "ai" | "fallback_no_ai"
+    status_note: Optional[str] = None
+    internal_conflicts: List[FactCheckClaimItem] = Field(default_factory=list)
+    factual_checks: List[FactCheckClaimItem] = Field(default_factory=list)
     items: List[FactCheckClaimItem] = Field(default_factory=list)
+    sources: List[AuthoritativeSource] = Field(default_factory=list)
     wikipedia_sources: List[dict] = Field(default_factory=list)
     created_at: str = Field(default_factory=utc_now)
 
@@ -96,4 +119,5 @@ class ChatResponse(BaseModel):
     question: str
     answer: str
     provider_used: str
+    mode: str = "ai"
     citations: List[ChatCitation] = Field(default_factory=list)

@@ -1,4 +1,4 @@
-"""Unit tests for MultiProviderAIRouter key pooling and rotation."""
+"""Unit tests for MultiProviderAIRouter key pooling, ordering, and model fallback."""
 from __future__ import annotations
 
 import httpx
@@ -12,8 +12,8 @@ from src.backend.ai_router import (
 from src.backend.models import ProviderKeys
 
 
-def test_collect_key_pool_merges_ui_and_env(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("GEMINI_API_KEYS", "env-g1, env-g2")
+def test_collect_key_pool_prioritizes_ui_before_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("GEMINI_API_KEYS", "env-g1, env-g2;env-g3")
     monkeypatch.setenv("GEMINI_API_KEY", "env-g2")
     monkeypatch.setenv("GROQ_API_KEY", "env-groq1")
     monkeypatch.delenv("GROQ_API_KEYS", raising=False)
@@ -22,12 +22,12 @@ def test_collect_key_pool_merges_ui_and_env(monkeypatch: pytest.MonkeyPatch) -> 
 
     router = MultiProviderAIRouter()
     ui_keys = ProviderKeys(
-        gemini_keys=["ui-g1", "env-g1"],
+        gemini_keys=["ui-g1, ui-g2", "env-g1"],
         openrouter_keys=["ui-or1"],
     )
     pool = router.collect_key_pool(ui_keys)
 
-    assert pool["gemini"] == ["ui-g1", "env-g1", "env-g2"]
+    assert pool["gemini"] == ["ui-g1", "ui-g2", "env-g1", "env-g2", "env-g3"]
     assert pool["groq"] == ["env-groq1"]
     assert pool["openrouter"] == ["ui-or1"]
 
@@ -50,7 +50,9 @@ async def test_generate_raises_when_no_keys(monkeypatch: pytest.MonkeyPatch) -> 
 
 
 @pytest.mark.asyncio
-async def test_generate_rotates_on_429_and_401(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_generate_rotates_keys_and_falls_back_models_on_404_503(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     for var in (
         "GEMINI_API_KEY",
         "GEMINI_API_KEYS",
@@ -61,7 +63,7 @@ async def test_generate_rotates_on_429_and_401(monkeypatch: pytest.MonkeyPatch) 
     ):
         monkeypatch.delenv(var, raising=False)
 
-    calls: list[str] = []
+    calls: list[tuple[str, str]] = []
 
     class MockAsyncClient:
         def __init__(self, *args, **kwargs):
@@ -76,16 +78,19 @@ async def test_generate_rotates_on_429_and_401(monkeypatch: pytest.MonkeyPatch) 
         async def post(self, url: str, headers=None, json=None):
             req = httpx.Request("POST", url)
             if "generativelanguage.googleapis.com" in url:
-                calls.append("gemini")
+                calls.append(("gemini", url))
                 if "key=g1" in url:
                     return httpx.Response(429, request=req, json={"error": "rate limit"})
                 return httpx.Response(401, request=req, json={"error": "unauthorized"})
             if "api.groq.com" in url:
-                calls.append("groq")
+                model = (json or {}).get("model", "")
+                calls.append(("groq", model))
+                if model == "llama-3.3-70b-versatile":
+                    return httpx.Response(503, request=req, json={"error": "overloaded"})
                 return httpx.Response(
                     200,
                     request=req,
-                    json={"choices": [{"message": {"content": "Groq succeeded!"}}]},
+                    json={"choices": [{"message": {"content": "Groq fallback succeeded!"}}]},
                 )
             return httpx.Response(500, request=req)
 
@@ -95,9 +100,11 @@ async def test_generate_rotates_on_429_and_401(monkeypatch: pytest.MonkeyPatch) 
     ui_keys = ProviderKeys(gemini_keys=["g1", "g2"], groq_keys=["gr1"])
     text, provider = await router.generate("Test prompt", ui_keys=ui_keys)
 
-    assert text == "Groq succeeded!"
+    assert text == "Groq fallback succeeded!"
     assert provider == "groq (key #1)"
-    assert calls == ["gemini", "gemini", "groq"]
+    assert [c[0] for c in calls] == ["gemini", "gemini", "groq", "groq"]
+    assert calls[2][1] == "llama-3.3-70b-versatile"
+    assert calls[3][1] == "llama-3.1-8b-instant"
 
 
 @pytest.mark.asyncio
