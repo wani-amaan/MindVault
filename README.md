@@ -168,7 +168,7 @@ cd ../..
 
 ## Developer
 
-**AMAAN QAYUM WANI. **
+**AMAAN QAYUM WANI.**
 
 ---
 
