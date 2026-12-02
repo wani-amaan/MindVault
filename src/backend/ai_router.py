@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import os
 import re
+import time
 from typing import Dict, List, Optional, Sequence, Tuple
 
 import httpx
@@ -76,6 +77,7 @@ class MultiProviderAIRouter:
 
     def __init__(self, timeout_seconds: float = 20.0) -> None:
         self.timeout_seconds = timeout_seconds
+        self._cooldowns: Dict[str, float] = {}
 
     def collect_key_pool(self, ui_keys: Optional[ProviderKeys] = None) -> Dict[str, List[str]]:
         ui = ui_keys or ProviderKeys()
@@ -137,8 +139,24 @@ class MultiProviderAIRouter:
         assert last_exc is not None
         raise last_exc
 
+    def clear_cooldowns(self) -> None:
+        self._cooldowns.clear()
+
+    def _is_cooling_down(self, provider: str, key: str) -> bool:
+        until = self._cooldowns.get(f"{provider}:{key}", 0.0)
+        return time.monotonic() < until
+
+    def _mark_cooldown(self, provider: str, key: str, status_code: Optional[int]) -> None:
+        if status_code in (401, 403):
+            self._cooldowns[f"{provider}:{key}"] = time.monotonic() + 300.0
+        elif status_code == 429:
+            self._cooldowns[f"{provider}:{key}"] = time.monotonic() + 60.0
+
     async def generate(
-        self, prompt: str, ui_keys: Optional[ProviderKeys] = None
+        self,
+        prompt: str,
+        ui_keys: Optional[ProviderKeys] = None,
+        bypass_cooldown: bool = False,
     ) -> Tuple[str, str]:
         """
         Tries each configured key (UI first, then .env) across Gemini -> Groq -> OpenRouter.
@@ -154,7 +172,15 @@ class MultiProviderAIRouter:
         errors: List[str] = []
         async with httpx.AsyncClient(timeout=self.timeout_seconds) as client:
             for provider, keys in pool.items():
-                for idx, key in enumerate(keys, start=1):
+                # Active keys first; cooled-down keys last (if all are cooling down, still try)
+                ordered = sorted(
+                    enumerate(keys, start=1),
+                    key=lambda pair: (0 if bypass_cooldown or not self._is_cooling_down(provider, pair[1]) else 1),
+                )
+                for idx, key in ordered:
+                    if not bypass_cooldown and self._is_cooling_down(provider, key) and len(keys) > 1:
+                        errors.append(f"{provider}#{idx}: cooldown")
+                        continue
                     try:
                         if provider == "gemini":
                             text = await self._call_gemini(client, prompt, key)
@@ -171,12 +197,17 @@ class MultiProviderAIRouter:
                                 key,
                                 extra_headers={"X-Title": "MindVault"},
                             )
+                        self._cooldowns.pop(f"{provider}:{key}", None)
                         return text, f"{provider} (key #{idx})"
                     except httpx.HTTPStatusError as exc:
+                        self._mark_cooldown(provider, key, exc.response.status_code)
                         errors.append(f"{provider}#{idx}: HTTP {exc.response.status_code}")
                     except Exception as exc:
                         errors.append(f"{provider}#{idx}: {type(exc).__name__}")
 
+        summary_errors = "; ".join(errors[:8])
+        if len(errors) > 8:
+            summary_errors += f"; ... (+{len(errors) - 8} more)"
         raise AllProvidersFailedError(
-            "All configured API keys failed or were rate-limited: " + "; ".join(errors)
+            "All configured API keys failed or were rate-limited: " + summary_errors
         )

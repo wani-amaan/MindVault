@@ -40,7 +40,7 @@ from src.backend.models import (
     TextIngestRequest,
 )
 
-MAX_UPLOAD_BYTES = 25 * 1024 * 1024  # 25 MB
+MAX_UPLOAD_BYTES = 100 * 1024 * 1024  # 100 MB
 
 DB_PATH = os.getenv("MINDVAULT_DB", "data/mindvault.db")
 _db: Optional[DatabaseEngine] = None
@@ -121,7 +121,7 @@ async def upload_document(file: UploadFile = File(...)) -> Dict[str, Any]:
     if len(raw_bytes) > MAX_UPLOAD_BYTES:
         raise HTTPException(
             status_code=413,
-            detail=f"File exceeds the 25 MB limit ({len(raw_bytes)} bytes).",
+            detail=f"File exceeds the 100 MB limit ({len(raw_bytes)} bytes).",
         )
 
     with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
@@ -292,6 +292,7 @@ async def export_fact_check_markdown(doc_id: str) -> Dict[str, Any]:
 @app.post("/ai/test-keys", tags=["AI"])
 async def test_ai_keys(payload: Optional[ProviderKeys] = None) -> Dict[str, Any]:
     try:
+        _router.clear_cooldowns()
         reply, provider_used = await _router.generate("Reply with OK.", ui_keys=payload)
         return {"status": "ok", "provider": provider_used, "reply": reply.strip()[:80]}
     except NoAIKeysError as exc:

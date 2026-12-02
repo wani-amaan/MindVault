@@ -137,3 +137,48 @@ async def test_generate_raises_when_all_fail(monkeypatch: pytest.MonkeyPatch) ->
     router = MultiProviderAIRouter()
     with pytest.raises(AllProvidersFailedError):
         await router.generate("Test", ui_keys=ProviderKeys(openrouter_keys=["or1"]))
+
+
+@pytest.mark.asyncio
+async def test_cooldown_skips_dead_key_on_second_call(monkeypatch: pytest.MonkeyPatch) -> None:
+    for var in (
+        "GEMINI_API_KEY", "GEMINI_API_KEYS",
+        "GROQ_API_KEY", "GROQ_API_KEYS",
+        "OPENROUTER_API_KEY", "OPENROUTER_API_KEYS",
+    ):
+        monkeypatch.delenv(var, raising=False)
+
+    tried: list[str] = []
+
+    class MockClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def post(self, url: str, headers=None, json=None):
+            req = httpx.Request("POST", url)
+            if "key=bad" in url:
+                tried.append("bad")
+                return httpx.Response(401, request=req)
+            tried.append("good")
+            return httpx.Response(
+                200,
+                request=req,
+                json={"candidates": [{"content": {"parts": [{"text": "OK"}]}}]},
+            )
+
+    monkeypatch.setattr(httpx, "AsyncClient", MockClient)
+    router = MultiProviderAIRouter()
+    keys = ProviderKeys(gemini_keys=["bad", "good"])
+
+    _, prov1 = await router.generate("One", ui_keys=keys)
+    _, prov2 = await router.generate("Two", ui_keys=keys)
+    assert prov1 == "gemini (key #2)"
+    assert prov2 == "gemini (key #2)"
+    # Second call should skip "bad" completely
+    assert tried == ["bad", "good", "good"]

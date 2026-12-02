@@ -4,7 +4,7 @@ const API_BASE = "http://127.0.0.1:8765";
 
 export const api = axios.create({
   baseURL: API_BASE,
-  timeout: 45000,
+  timeout: 120000,
 });
 
 export interface ProviderKeysPayload {
@@ -53,18 +53,22 @@ export type FactCheckStatus =
   | "INTERNAL_CONFLICT"
   | "UNVERIFIED";
 
+export interface AuthoritativeSource {
+  title: string;
+  url: string;
+  extract: string;
+  source_name: string;
+  authority_tier: string;
+}
+
 export interface FactCheckClaimItem {
   claim: string;
   quote: string;
   status: FactCheckStatus;
   explanation: string;
   source_url?: string | null;
-}
-
-export interface WikipediaSource {
-  title: string;
-  url: string;
-  extract: string;
+  source_name?: string | null;
+  authority_tier?: string | null;
 }
 
 export interface FactCheckReport {
@@ -72,8 +76,13 @@ export interface FactCheckReport {
   document_id: string;
   summary: string;
   provider_used: string;
+  domain_detected: string;
+  mode: string;
+  status_note?: string | null;
+  internal_conflicts: FactCheckClaimItem[];
+  factual_checks: FactCheckClaimItem[];
   items: FactCheckClaimItem[];
-  wikipedia_sources: WikipediaSource[];
+  sources: AuthoritativeSource[];
   created_at: string;
 }
 
@@ -88,6 +97,7 @@ export interface ChatResponse {
   question: string;
   answer: string;
   provider_used: string;
+  mode?: string;
   citations: ChatCitation[];
 }
 
