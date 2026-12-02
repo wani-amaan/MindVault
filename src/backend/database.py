@@ -65,6 +65,9 @@ CREATE TABLE IF NOT EXISTS fact_checks (
     wikipedia_sources_json TEXT NOT NULL DEFAULT '[]',
     created_at TEXT NOT NULL
 );
+
+CREATE INDEX IF NOT EXISTS idx_chunks_doc_idx ON chunks(document_id, chunk_index);
+CREATE INDEX IF NOT EXISTS idx_fact_checks_doc_created ON fact_checks(document_id, created_at DESC);
 """
 
 
@@ -126,28 +129,23 @@ class DatabaseEngine:
                     doc.created_at,
                 ),
             )
-            for chunk in chunks:
-                await db.execute(
-                    """
-                    INSERT INTO chunks (id, document_id, chunk_index, page_number, content, created_at)
-                    VALUES (?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        chunk.id,
-                        chunk.document_id,
-                        chunk.chunk_index,
-                        chunk.page_number,
-                        chunk.content,
-                        chunk.created_at,
-                    ),
-                )
-                await db.execute(
-                    """
-                    INSERT INTO chunks_fts (chunk_id, document_id, doc_title, content)
-                    VALUES (?, ?, ?, ?)
-                    """,
-                    (chunk.id, chunk.document_id, doc.title, chunk.content),
-                )
+            await db.executemany(
+                """
+                INSERT INTO chunks (id, document_id, chunk_index, page_number, content, created_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                [
+                    (c.id, c.document_id, c.chunk_index, c.page_number, c.content, c.created_at)
+                    for c in chunks
+                ],
+            )
+            await db.executemany(
+                """
+                INSERT INTO chunks_fts (chunk_id, document_id, doc_title, content)
+                VALUES (?, ?, ?, ?)
+                """,
+                [(c.id, c.document_id, doc.title, c.content) for c in chunks],
+            )
             await db.commit()
         doc.chunk_count = len(chunks)
         return doc
@@ -207,7 +205,13 @@ class DatabaseEngine:
         self, query: str, document_id: Optional[str] = None, limit: int = 6
     ) -> List[Dict[str, Any]]:
         sanitized = "".join(c for c in query if c.isalnum() or c in (" ", "-", "_")).strip()
-        words = [w for w in sanitized.split() if len(w) > 1]
+        _fts_stop = {
+            "what", "when", "where", "which", "who", "whom", "why", "how",
+            "is", "was", "are", "were", "the", "and", "for", "with", "that",
+            "this", "from", "into", "about", "did", "does", "have", "has", "had",
+        }
+        raw_words = [w for w in sanitized.split() if len(w) > 1]
+        words = [w for w in raw_words if w.lower() not in _fts_stop] or raw_words
 
         async with aiosqlite.connect(self.db_path) as db:
             db.row_factory = aiosqlite.Row

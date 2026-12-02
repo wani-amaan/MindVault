@@ -115,18 +115,23 @@ async def upload_document(file: UploadFile = File(...)) -> Dict[str, Any]:
             detail=f"Unsupported file type '{suffix}'. Upload a .pdf, .txt, or .md file.",
         )
 
-    raw_bytes = await file.read()
-    if not raw_bytes:
-        raise HTTPException(status_code=400, detail="Uploaded file is empty.")
-    if len(raw_bytes) > MAX_UPLOAD_BYTES:
-        raise HTTPException(
-            status_code=413,
-            detail=f"File exceeds the 100 MB limit ({len(raw_bytes)} bytes).",
-        )
-
+    total_bytes = 0
     with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
-        tmp.write(raw_bytes)
         tmp_path = tmp.name
+        while chunk := await file.read(1024 * 1024):
+            total_bytes += len(chunk)
+            if total_bytes > MAX_UPLOAD_BYTES:
+                tmp.close()
+                Path(tmp_path).unlink(missing_ok=True)
+                raise HTTPException(
+                    status_code=413,
+                    detail="File exceeds the 100 MB limit.",
+                )
+            tmp.write(chunk)
+
+    if total_bytes == 0:
+        Path(tmp_path).unlink(missing_ok=True)
+        raise HTTPException(status_code=400, detail="Uploaded file is empty.")
 
     try:
         try:

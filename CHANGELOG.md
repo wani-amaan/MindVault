@@ -4,9 +4,9 @@ All notable changes to MindVault are documented in this file.
 
 ## [1.0.0]
 ### Added & Updated
-- **Document & Text Workspace:** Supports pasted notes (with live word/character counts) and `.pdf` (PyMuPDF), `.txt`, `.md` uploads up to 100 MB stored in SQLite WAL with SQLite FTS5 BM25 search and keyword highlighting.
-- **Minimalist Welcome & Theme Support:** Added an animated welcome landing screen, Light/Dark warm editorial themes, and a responsive `980x660` Tauri v2 window (`dragDropEnabled: false`).
-- **Domain-Prioritized Two-Column Verification:** Added `authoritative_sources.py` (PubMed, OpenAlex, arXiv, official domains, Wikipedia; social media excluded), separated Internal Conflicts from External Factual Checks, added 100,000-character multi-window checking, and added `.md` report export to `Downloads`.
-- **Multi-Provider Key Router & Zero-Key Fallback:** Supports unlimited comma/newline keys (UI prioritized over `.env`, free and paid tiers) across Gemini, Groq, and OpenRouter with per-model fallbacks, key cooldowns, `/ai/test-keys`, and graceful fallback mode when no AI keys are available.
-- **Grounded Document Chat:** Enforces inline section citations, hides unrelated citations on refusals, formats answers cleanly, and collapses source previews.
+- **Document & Text Workspace:** Streaming uploads up to 100 MB (`.pdf`, `.txt`, `.md`), unlimited pasted notes with live word/character counts, batch SQLite WAL + FTS5 (`executemany` + indexes), and keyword highlighting.
+- **Minimalist Welcome & Editorial UI:** Animated minimalist landing screen, Light/Dark warm paper & graphite themes, uniform typography, and responsive `980x660` Tauri v2 window (`dragDropEnabled: false`).
+- **Domain-Prioritized Two-Column Verification:** Concurrent `asyncio.gather` lookups across PubMed, OpenAlex, arXiv, official `.gov`/`.edu` domains, and Wikipedia (excluding social media/video sites), separated Internal Conflicts vs. External Factual Checks, `100,000`-character multi-window analysis, and `.md` export to `Downloads`.
+- **Unlimited BYOK Key Router & Zero-Key Fallbacks:** UI-first -> `.env`-second pooling across Gemini, Groq, and OpenRouter (free and paid tiers), model fallbacks, key prefix mismatch warnings, dead-key cooldowns, `/ai/test-keys`, deterministic local conflict checks, and extractive sentence-ranking offline Q&A.
+- **Grounded Document Chat:** Inline section citations behind collapsible `Sources (N)` toggles and refusal citation suppression.
 - **Windows Launcher & Test Suite:** Added `start_mindvault.bat` and 15 automated unit and FastAPI `TestClient` integration tests.

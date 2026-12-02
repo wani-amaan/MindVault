@@ -274,10 +274,18 @@ class DocumentFactChecker:
 
         capped_text = raw_text[:100000]
         window_size = 20000
-        windows = [
-            capped_text[i : i + window_size]
-            for i in range(0, len(capped_text), window_size)
-        ] or [capped_text]
+        windows: List[str] = []
+        pos = 0
+        while pos < len(capped_text):
+            end = min(pos + window_size, len(capped_text))
+            if end < len(capped_text):
+                split_at = max(capped_text.rfind("\n\n", pos, end), capped_text.rfind(". ", pos, end))
+                if split_at > pos + (window_size // 2):
+                    end = split_at + 1
+            windows.append(capped_text[pos:end].strip())
+            pos = end
+        if not windows:
+            windows = [capped_text]
 
         other_docs = await self.db.get_other_documents_context(exclude_doc_id=doc_id, limit=4)
         other_docs_str = (

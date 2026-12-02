@@ -6,6 +6,7 @@ ahead of general encyclopedia references (Wikipedia). Excludes social media and 
 """
 from __future__ import annotations
 
+import asyncio
 import re
 import urllib.parse
 import xml.etree.ElementTree as ET
@@ -323,21 +324,27 @@ async def gather_authoritative_sources(
     collected: List[AuthoritativeSource] = []
 
     async with httpx.AsyncClient(timeout=5.0, headers={"User-Agent": USER_AGENT}) as client:
+        tasks = []
         if domain == DocumentDomain.MEDICINE_HEALTH:
-            collected.extend(await fetch_pubmed(client, primary_query))
-            collected.extend(await fetch_ddg_reference(client, primary_query, domain))
+            tasks.append(fetch_pubmed(client, primary_query))
+            tasks.append(fetch_ddg_reference(client, primary_query, domain))
         elif domain == DocumentDomain.ENGINEERING_SCIENCE:
-            collected.extend(await fetch_openalex(client, primary_query))
-            collected.extend(await fetch_arxiv(client, primary_query))
-            collected.extend(await fetch_ddg_reference(client, primary_query, domain))
+            tasks.append(fetch_openalex(client, primary_query))
+            tasks.append(fetch_arxiv(client, primary_query))
+            tasks.append(fetch_ddg_reference(client, primary_query, domain))
         elif domain == DocumentDomain.LAW_POLITICS:
-            collected.extend(await fetch_ddg_reference(client, primary_query, domain))
+            tasks.append(fetch_ddg_reference(client, primary_query, domain))
         else:
-            collected.extend(await fetch_ddg_reference(client, primary_query, domain))
-            collected.extend(await fetch_openalex(client, primary_query))
+            tasks.append(fetch_ddg_reference(client, primary_query, domain))
+            tasks.append(fetch_openalex(client, primary_query))
 
         for entity in queries:
-            collected.extend(await fetch_wikipedia(client, entity))
+            tasks.append(fetch_wikipedia(client, entity))
+
+        results = await asyncio.gather(*tasks, return_exceptions=True)
+        for res in results:
+            if isinstance(res, list):
+                collected.extend(res)
 
     # Filter blocked URLs, deduplicate by URL, and rank Tier 1 ahead of Tier 2
     seen_urls = set()

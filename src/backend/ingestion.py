@@ -19,6 +19,14 @@ def compute_sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def compute_sha256_file(file_path: str) -> str:
+    hasher = hashlib.sha256()
+    with open(file_path, "rb") as f:
+        while chunk := f.read(65536):
+            hasher.update(chunk)
+    return hasher.hexdigest()
+
+
 def split_into_chunks(
     doc_id: str, pages: List[Tuple[int, str]], max_chars: int = MAX_CHUNK_CHARS
 ) -> List[ChunkRecord]:
@@ -123,10 +131,7 @@ def ingest_file(file_path: str, original_filename: str | None = None) -> Tuple[D
     if ext not in (".pdf", ".txt", ".md"):
         raise ValueError(f"Unsupported file format '{ext}'. Supported formats: .pdf, .txt, .md")
 
-    with open(file_path, "rb") as f:
-        raw_bytes = f.read()
-
-    sha = compute_sha256_bytes(raw_bytes)
+    sha = compute_sha256_file(file_path)
     doc_id = generate_uuid()
     pages: List[Tuple[int, str]] = []
 
@@ -141,7 +146,8 @@ def ingest_file(file_path: str, original_filename: str | None = None) -> Tuple[D
             pdf.close()
         source_type = "pdf"
     else:
-        text = raw_bytes.decode("utf-8", errors="replace").strip()
+        with open(file_path, "r", encoding="utf-8", errors="replace") as f:
+            text = f.read().strip()
         if text:
             pages.append((1, text))
         source_type = ext.lstrip(".")
