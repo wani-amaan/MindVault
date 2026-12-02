@@ -175,24 +175,28 @@ npm run tauri dev
 
 ```text
 MindVault/
-??? src/backend/
-?   ??? main.py                  # FastAPI routes, streaming upload, export & offline QA
-?   ??? models.py                # Pydantic v2 request/response schemas
-?   ??? database.py              # SQLite WAL, indexes, batch inserts & FTS5 search
-?   ??? ingestion.py             # Streaming SHA-256, PDF (PyMuPDF), TXT, and MD chunking
-?   ??? ai_router.py             # Multi-provider key pool, model fallback & cooldowns
-?   ??? authoritative_sources.py # Concurrent PubMed/OpenAlex/arXiv/Gov/Wiki fetcher
-?   ??? fact_checker.py          # Multi-window verification & local conflict scanner
-??? mindvault-ui/
-?   ??? src/                     # React 19 + TypeScript UI, themes & Axios client
-?   ??? src-tauri/               # Tauri v2 desktop window configuration
-??? tests/
-?   ??? test_ai_router.py
-?   ??? test_authoritative_sources.py
-?   ??? test_api.py
-??? start_mindvault.bat          # Windows 1-click launcher
-??? .env.example                 # Sample environment variables
-??? pyproject.toml               # Python dependencies & pytest configuration
+├── src/
+│   └── backend/
+│       ├── main.py                  # FastAPI routes, streaming upload, export & offline QA
+│       ├── models.py                # Pydantic v2 request/response schemas
+│       ├── database.py              # SQLite WAL, indexes, batch inserts & FTS5 search
+│       ├── ingestion.py             # Streaming SHA-256, PDF (PyMuPDF), TXT, and MD chunking
+│       ├── ai_router.py             # Multi-provider key pool, model fallback & cooldowns
+│       ├── authoritative_sources.py # Concurrent PubMed/OpenAlex/arXiv/Gov/Wiki fetcher
+│       └── fact_checker.py          # Multi-window verification & local conflict scanner
+│
+├── mindvault-ui/
+│   ├── src/                         # React 19 + TypeScript UI, themes & Axios client
+│   └── src-tauri/                   # Tauri v2 desktop window configuration
+│
+├── tests/
+│   ├── test_ai_router.py
+│   ├── test_authoritative_sources.py
+│   └── test_api.py
+│
+├── start_mindvault.bat              # Windows 1-click launcher
+├── .env.example                     # Sample environment variables
+└── pyproject.toml                   # Python dependencies & pytest configuration
 ```
 
 Run all checks from the repository root:
@@ -212,9 +216,7 @@ cargo check --manifest-path mindvault-ui/src-tauri/Cargo.toml
 
 ## Developer
 
-**AMAAN QAYUM WANI.**
-
-GitHub: [https://github.com/wani-amaan](https://github.com/wani-amaan)
+AMAAN QAYUM WANI.
 ---
 
 ## License
