@@ -28,6 +28,8 @@ export interface ChunkItem {
   document_id: string;
   chunk_index: number;
   page_number: number;
+  section_heading?: string | null;
+  paragraph_index?: number;
   content: string;
   created_at: string;
 }
@@ -43,6 +45,7 @@ export interface SearchHit {
   document_title: string;
   chunk_index: number;
   page_number: number;
+  section_heading?: string | null;
   content: string;
   rank: number;
 }
@@ -51,6 +54,7 @@ export type FactCheckStatus =
   | "SUPPORTED"
   | "FACTUALLY_INCONSISTENT"
   | "INTERNAL_CONFLICT"
+  | "POTENTIAL_INCONSISTENCY"
   | "UNVERIFIED";
 
 export interface AuthoritativeSource {
@@ -58,7 +62,10 @@ export interface AuthoritativeSource {
   url: string;
   extract: string;
   source_name: string;
+  discovery_platform?: string | null;
+  publication_year?: number | null;
   authority_tier: string;
+  evaluation_status?: string;
 }
 
 export interface FactCheckClaimItem {
@@ -66,9 +73,13 @@ export interface FactCheckClaimItem {
   quote: string;
   status: FactCheckStatus;
   explanation: string;
+  confidence?: string | null;
+  evidence_summary?: string | null;
   source_url?: string | null;
   source_name?: string | null;
   authority_tier?: string | null;
+  section_heading?: string | null;
+  page_number?: number | null;
 }
 
 export interface FactCheckReport {
@@ -79,6 +90,16 @@ export interface FactCheckReport {
   domain_detected: string;
   mode: string;
   status_note?: string | null;
+  coverage_note?: string | null;
+  total_claims_extracted?: number;
+  total_claims_checked?: number;
+  confirmed_contradictions_count?: number;
+  potential_inconsistencies_count?: number;
+  external_errors_count?: number;
+  supported_count?: number;
+  unverified_count?: number;
+  sources_discovered_count?: number;
+  sources_evaluated_count?: number;
   internal_conflicts: FactCheckClaimItem[];
   factual_checks: FactCheckClaimItem[];
   items: FactCheckClaimItem[];
@@ -126,9 +147,12 @@ export const MindVaultAPI = {
     return res.data;
   },
 
-  uploadFile: async (file: File) => {
+  uploadFile: async (file: File, apiKeys?: ProviderKeysPayload) => {
     const formData = new FormData();
     formData.append("file", file);
+    if (apiKeys) {
+      formData.append("api_keys", JSON.stringify(apiKeys));
+    }
     const res = await api.post("/documents/upload", formData, {
       headers: { "Content-Type": "multipart/form-data" },
     });

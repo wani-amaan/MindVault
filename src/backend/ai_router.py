@@ -1,11 +1,12 @@
 """
 ai_router.py - Multi-Provider API Key Router
 Supports unlimited comma/newline-separated keys (UI first, then .env) across
-Google Gemini, Groq, and OpenRouter (both free and paid tiers) with automatic
-model fallback and key rotation.
+Google Gemini, Groq, and OpenRouter (free and paid tiers) with model fallback,
+cooldown tracking, and multimodal Vision OCR for scanned PDF pages.
 """
 from __future__ import annotations
 
+import base64
 import os
 import re
 import time
@@ -74,10 +75,27 @@ class MultiProviderAIRouter:
         "google/gemma-3-27b-it:free",
         "openai/gpt-4o-mini",
     )
+    OPENROUTER_VISION_MODELS = (
+        "google/gemma-3-27b-it:free",
+        "openai/gpt-4o-mini",
+    )
 
-    def __init__(self, timeout_seconds: float = 20.0) -> None:
+    def __init__(self, timeout_seconds: float = 25.0) -> None:
         self.timeout_seconds = timeout_seconds
         self._cooldowns: Dict[str, float] = {}
+
+    def clear_cooldowns(self) -> None:
+        self._cooldowns.clear()
+
+    def _is_cooling_down(self, provider: str, key: str) -> bool:
+        until = self._cooldowns.get(f"{provider}:{key}", 0.0)
+        return time.monotonic() < until
+
+    def _mark_cooldown(self, provider: str, key: str, status_code: Optional[int]) -> None:
+        if status_code in (401, 403):
+            self._cooldowns[f"{provider}:{key}"] = time.monotonic() + 300.0
+        elif status_code == 429:
+            self._cooldowns[f"{provider}:{key}"] = time.monotonic() + 60.0
 
     def collect_key_pool(self, ui_keys: Optional[ProviderKeys] = None) -> Dict[str, List[str]]:
         ui = ui_keys or ProviderKeys()
@@ -87,13 +105,55 @@ class MultiProviderAIRouter:
             "openrouter": _merge_keys(ui.openrouter_keys, _parse_keys_env("OPENROUTER_API_KEYS", "OPENROUTER_API_KEY")),
         }
 
-    async def _call_gemini(self, client: httpx.AsyncClient, prompt: str, api_key: str) -> str:
+    async def _call_gemini(
+        self, client: httpx.AsyncClient, prompt: str, api_key: str, max_tokens: int = 4096
+    ) -> str:
         last_exc: Optional[Exception] = None
         for model in self.GEMINI_MODELS:
             url = self.GEMINI_URL_TEMPLATE.format(model=model)
             resp = await client.post(
                 f"{url}?key={api_key}",
-                json={"contents": [{"parts": [{"text": prompt}]}]},
+                json={
+                    "contents": [{"parts": [{"text": prompt}]}],
+                    "generationConfig": {"temperature": 0.1, "maxOutputTokens": max_tokens},
+                },
+            )
+            if resp.status_code in (404, 503):
+                last_exc = httpx.HTTPStatusError(
+                    f"HTTP {resp.status_code}", request=resp.request, response=resp
+                )
+                continue
+            resp.raise_for_status()
+            data = resp.json()
+            return data["candidates"][0]["content"]["parts"][0]["text"]
+        assert last_exc is not None
+        raise last_exc
+
+    async def _call_gemini_vision(
+        self, client: httpx.AsyncClient, image_bytes: bytes, mime_type: str, api_key: str
+    ) -> str:
+        b64 = base64.b64encode(image_bytes).decode("ascii")
+        ocr_prompt = (
+            "Extract all readable text verbatim from this scanned document page. "
+            "Preserve headings, paragraphs, dates, numbers, and tables cleanly. "
+            "Return only the extracted text without commentary."
+        )
+        last_exc: Optional[Exception] = None
+        for model in self.GEMINI_MODELS:
+            url = self.GEMINI_URL_TEMPLATE.format(model=model)
+            resp = await client.post(
+                f"{url}?key={api_key}",
+                json={
+                    "contents": [
+                        {
+                            "parts": [
+                                {"text": ocr_prompt},
+                                {"inline_data": {"mime_type": mime_type, "data": b64}},
+                            ]
+                        }
+                    ],
+                    "generationConfig": {"temperature": 0.0, "maxOutputTokens": 4096},
+                },
             )
             if resp.status_code in (404, 503):
                 last_exc = httpx.HTTPStatusError(
@@ -114,6 +174,7 @@ class MultiProviderAIRouter:
         prompt: str,
         api_key: str,
         extra_headers: Optional[Dict[str, str]] = None,
+        max_tokens: int = 4096,
     ) -> str:
         headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
         if extra_headers:
@@ -125,7 +186,7 @@ class MultiProviderAIRouter:
                 "model": model,
                 "messages": [{"role": "user", "content": prompt}],
                 "temperature": 0.1,
-                "max_tokens": 2048,
+                "max_tokens": max_tokens,
             }
             resp = await client.post(url, headers=headers, json=payload)
             if resp.status_code in (404, 503):
@@ -139,54 +200,74 @@ class MultiProviderAIRouter:
         assert last_exc is not None
         raise last_exc
 
-    def clear_cooldowns(self) -> None:
-        self._cooldowns.clear()
-
-    def _is_cooling_down(self, provider: str, key: str) -> bool:
-        until = self._cooldowns.get(f"{provider}:{key}", 0.0)
-        return time.monotonic() < until
-
-    def _mark_cooldown(self, provider: str, key: str, status_code: Optional[int]) -> None:
-        if status_code in (401, 403):
-            self._cooldowns[f"{provider}:{key}"] = time.monotonic() + 300.0
-        elif status_code == 429:
-            self._cooldowns[f"{provider}:{key}"] = time.monotonic() + 60.0
+    async def _call_openrouter_vision(
+        self, client: httpx.AsyncClient, image_bytes: bytes, mime_type: str, api_key: str
+    ) -> str:
+        b64 = base64.b64encode(image_bytes).decode("ascii")
+        headers = {
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+            "X-Title": "MindVault",
+        }
+        last_exc: Optional[Exception] = None
+        for model in self.OPENROUTER_VISION_MODELS:
+            payload = {
+                "model": model,
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "text",
+                                "text": "Extract all readable text verbatim from this scanned document page. Return only the extracted text.",
+                            },
+                            {
+                                "type": "image_url",
+                                "image_url": {"url": f"data:{mime_type};base64,{b64}"},
+                            },
+                        ],
+                    }
+                ],
+                "temperature": 0.0,
+                "max_tokens": 4096,
+            }
+            resp = await client.post(self.OPENROUTER_URL, headers=headers, json=payload)
+            if resp.status_code in (404, 503):
+                last_exc = httpx.HTTPStatusError(
+                    f"HTTP {resp.status_code}", request=resp.request, response=resp
+                )
+                continue
+            resp.raise_for_status()
+            data = resp.json()
+            return data["choices"][0]["message"]["content"]
+        assert last_exc is not None
+        raise last_exc
 
     async def generate(
-        self,
-        prompt: str,
-        ui_keys: Optional[ProviderKeys] = None,
-        bypass_cooldown: bool = False,
+        self, prompt: str, ui_keys: Optional[ProviderKeys] = None, max_tokens: int = 4096
     ) -> Tuple[str, str]:
-        """
-        Tries each configured key (UI first, then .env) across Gemini -> Groq -> OpenRouter.
-        Automatically tries model fallbacks on 404/503 and rotates keys on errors/rate limits.
-        """
         pool = self.collect_key_pool(ui_keys)
         total_keys = sum(len(v) for v in pool.values())
         if total_keys == 0:
-            raise NoAIKeysError(
-                "No API keys configured in UI settings or .env."
-            )
+            raise NoAIKeysError("No API keys configured in UI settings or .env.")
 
         errors: List[str] = []
         async with httpx.AsyncClient(timeout=self.timeout_seconds) as client:
             for provider, keys in pool.items():
-                # Active keys first; cooled-down keys last (if all are cooling down, still try)
                 ordered = sorted(
                     enumerate(keys, start=1),
-                    key=lambda pair: (0 if bypass_cooldown or not self._is_cooling_down(provider, pair[1]) else 1),
+                    key=lambda pair: (0 if not self._is_cooling_down(provider, pair[1]) else 1),
                 )
                 for idx, key in ordered:
-                    if not bypass_cooldown and self._is_cooling_down(provider, key) and len(keys) > 1:
+                    if self._is_cooling_down(provider, key) and len(keys) > 1:
                         errors.append(f"{provider}#{idx}: cooldown")
                         continue
                     try:
                         if provider == "gemini":
-                            text = await self._call_gemini(client, prompt, key)
+                            text = await self._call_gemini(client, prompt, key, max_tokens=max_tokens)
                         elif provider == "groq":
                             text = await self._call_openai_compat_models(
-                                client, self.GROQ_URL, self.GROQ_MODELS, prompt, key
+                                client, self.GROQ_URL, self.GROQ_MODELS, prompt, key, max_tokens=max_tokens
                             )
                         else:
                             text = await self._call_openai_compat_models(
@@ -196,6 +277,7 @@ class MultiProviderAIRouter:
                                 prompt,
                                 key,
                                 extra_headers={"X-Title": "MindVault"},
+                                max_tokens=max_tokens,
                             )
                         self._cooldowns.pop(f"{provider}:{key}", None)
                         return text, f"{provider} (key #{idx})"
@@ -211,3 +293,37 @@ class MultiProviderAIRouter:
         raise AllProvidersFailedError(
             "All configured API keys failed or were rate-limited: " + summary_errors
         )
+
+    async def extract_text_from_image_bytes(
+        self,
+        image_bytes: bytes,
+        mime_type: str = "image/png",
+        ui_keys: Optional[ProviderKeys] = None,
+    ) -> str:
+        """Runs Vision OCR across configured Gemini or OpenRouter keys."""
+        pool = self.collect_key_pool(ui_keys)
+        vision_pool = {
+            "gemini": pool.get("gemini", []),
+            "openrouter": pool.get("openrouter", []),
+        }
+        if not vision_pool["gemini"] and not vision_pool["openrouter"]:
+            raise NoAIKeysError(
+                "No Gemini or OpenRouter API keys available for Vision OCR on scanned PDF pages."
+            )
+
+        errors: List[str] = []
+        async with httpx.AsyncClient(timeout=self.timeout_seconds) as client:
+            for provider, keys in vision_pool.items():
+                for idx, key in enumerate(keys, start=1):
+                    try:
+                        if provider == "gemini":
+                            text = await self._call_gemini_vision(client, image_bytes, mime_type, key)
+                        else:
+                            text = await self._call_openrouter_vision(client, image_bytes, mime_type, key)
+                        return text.strip()
+                    except httpx.HTTPStatusError as exc:
+                        errors.append(f"{provider}#{idx}: HTTP {exc.response.status_code}")
+                    except Exception as exc:
+                        errors.append(f"{provider}#{idx}: {type(exc).__name__}")
+
+        raise AllProvidersFailedError("Vision OCR failed: " + "; ".join(errors[:6]))

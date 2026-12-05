@@ -23,6 +23,7 @@ class FactCheckStatus(str, Enum):
     SUPPORTED = "SUPPORTED"
     FACTUALLY_INCONSISTENT = "FACTUALLY_INCONSISTENT"
     INTERNAL_CONFLICT = "INTERNAL_CONFLICT"
+    POTENTIAL_INCONSISTENCY = "POTENTIAL_INCONSISTENCY"
     UNVERIFIED = "UNVERIFIED"
 
 
@@ -38,7 +39,26 @@ class AuthoritativeSource(BaseModel):
     url: str
     extract: str
     source_name: str
-    authority_tier: str  # "TIER_1_INSTITUTIONAL" | "TIER_2_REFERENCE"
+    discovery_platform: Optional[str] = None
+    publication_year: Optional[int] = None
+    authority_tier: str  # "TIER_1_INSTITUTIONAL" | "TIER_2_REFERENCE" | "TIER_3_INDEX"
+    evaluation_status: str = "EVALUATED"  # "DISCOVERED" | "EVALUATED" | "SUPPORTS" | "CONTRADICTS" | "INSUFFICIENT"
+
+
+class ExtractedClaim(BaseModel):
+    claim_id: str
+    exact_text: str
+    subject: str
+    relationship: str
+    time_period: Optional[str] = None
+    value_and_unit: Optional[str] = None
+    metric_and_denominator: Optional[str] = None
+    geographic_scope: Optional[str] = None
+    population_or_group: Optional[str] = None
+    conditions: Optional[str] = None
+    section_heading: Optional[str] = None
+    page_number: int = 1
+    paragraph_index: int = 0
 
 
 class ProviderKeys(BaseModel):
@@ -57,6 +77,8 @@ class ChunkRecord(BaseModel):
     document_id: str
     chunk_index: int
     page_number: int = 1
+    section_heading: Optional[str] = None
+    paragraph_index: int = 0
     content: str
     created_at: str = Field(default_factory=utc_now)
 
@@ -64,7 +86,7 @@ class ChunkRecord(BaseModel):
 class DocumentRecord(BaseModel):
     id: str = Field(default_factory=generate_uuid)
     title: str
-    source_type: str  # "text", "pdf", "txt", "md"
+    source_type: str  # "text", "pdf", "pdf-ocr", "txt", "md"
     file_hash_sha256: str
     raw_text: str
     chunk_count: int = 0
@@ -76,9 +98,13 @@ class FactCheckClaimItem(BaseModel):
     quote: str = ""
     status: FactCheckStatus = FactCheckStatus.UNVERIFIED
     explanation: str
+    confidence: Optional[str] = None  # "HIGH" | "MEDIUM" | "LOW"
+    evidence_summary: Optional[str] = None
     source_url: Optional[str] = None
     source_name: Optional[str] = None
     authority_tier: Optional[str] = None
+    section_heading: Optional[str] = None
+    page_number: Optional[int] = None
 
 
 class FactCheckRequest(BaseModel):
@@ -93,6 +119,17 @@ class FactCheckReport(BaseModel):
     domain_detected: str = DocumentDomain.GENERAL.value
     mode: str = "ai"  # "ai" | "fallback_no_ai"
     status_note: Optional[str] = None
+    coverage_note: Optional[str] = None
+    total_claims_extracted: int = 0
+    total_claims_checked: int = 0
+    confirmed_contradictions_count: int = 0
+    potential_inconsistencies_count: int = 0
+    external_errors_count: int = 0
+    supported_count: int = 0
+    unverified_count: int = 0
+    sources_discovered_count: int = 0
+    sources_evaluated_count: int = 0
+    extracted_claims: List[ExtractedClaim] = Field(default_factory=list)
     internal_conflicts: List[FactCheckClaimItem] = Field(default_factory=list)
     factual_checks: List[FactCheckClaimItem] = Field(default_factory=list)
     items: List[FactCheckClaimItem] = Field(default_factory=list)

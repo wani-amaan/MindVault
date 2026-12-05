@@ -13,6 +13,7 @@ from src.backend.models import (
     AuthoritativeSource,
     ChunkRecord,
     DocumentRecord,
+    ExtractedClaim,
     FactCheckClaimItem,
     FactCheckReport,
     FactCheckStatus,
@@ -38,6 +39,8 @@ CREATE TABLE IF NOT EXISTS chunks (
     document_id TEXT NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
     chunk_index INTEGER NOT NULL,
     page_number INTEGER NOT NULL DEFAULT 1,
+    section_heading TEXT,
+    paragraph_index INTEGER NOT NULL DEFAULT 0,
     content TEXT NOT NULL,
     created_at TEXT NOT NULL
 );
@@ -58,6 +61,17 @@ CREATE TABLE IF NOT EXISTS fact_checks (
     domain_detected TEXT NOT NULL DEFAULT 'GENERAL',
     mode TEXT NOT NULL DEFAULT 'ai',
     status_note TEXT,
+    coverage_note TEXT,
+    total_claims_extracted INTEGER NOT NULL DEFAULT 0,
+    total_claims_checked INTEGER NOT NULL DEFAULT 0,
+    confirmed_contradictions_count INTEGER NOT NULL DEFAULT 0,
+    potential_inconsistencies_count INTEGER NOT NULL DEFAULT 0,
+    external_errors_count INTEGER NOT NULL DEFAULT 0,
+    supported_count INTEGER NOT NULL DEFAULT 0,
+    unverified_count INTEGER NOT NULL DEFAULT 0,
+    sources_discovered_count INTEGER NOT NULL DEFAULT 0,
+    sources_evaluated_count INTEGER NOT NULL DEFAULT 0,
+    extracted_claims_json TEXT NOT NULL DEFAULT '[]',
     internal_conflicts_json TEXT NOT NULL DEFAULT '[]',
     factual_checks_json TEXT NOT NULL DEFAULT '[]',
     items_json TEXT NOT NULL DEFAULT '[]',
@@ -82,19 +96,37 @@ class DatabaseEngine:
         async with aiosqlite.connect(self.db_path) as db:
             await db.executescript(SCHEMA_SQL)
 
-            async with db.execute("PRAGMA table_info(fact_checks);") as cursor:
-                existing_cols = {r[1] for r in await cursor.fetchall()}
+            async with db.execute("PRAGMA table_info(chunks);") as cursor:
+                chunk_cols = {r[1] for r in await cursor.fetchall()}
+            for col_name, col_def in [
+                ("section_heading", "TEXT"),
+                ("paragraph_index", "INTEGER NOT NULL DEFAULT 0"),
+            ]:
+                if col_name not in chunk_cols:
+                    await db.execute(f"ALTER TABLE chunks ADD COLUMN {col_name} {col_def};")
 
-            migrations = [
+            async with db.execute("PRAGMA table_info(fact_checks);") as cursor:
+                fc_cols = {r[1] for r in await cursor.fetchall()}
+            for col_name, col_def in [
                 ("domain_detected", "TEXT NOT NULL DEFAULT 'GENERAL'"),
                 ("mode", "TEXT NOT NULL DEFAULT 'ai'"),
                 ("status_note", "TEXT"),
+                ("coverage_note", "TEXT"),
+                ("total_claims_extracted", "INTEGER NOT NULL DEFAULT 0"),
+                ("total_claims_checked", "INTEGER NOT NULL DEFAULT 0"),
+                ("confirmed_contradictions_count", "INTEGER NOT NULL DEFAULT 0"),
+                ("potential_inconsistencies_count", "INTEGER NOT NULL DEFAULT 0"),
+                ("external_errors_count", "INTEGER NOT NULL DEFAULT 0"),
+                ("supported_count", "INTEGER NOT NULL DEFAULT 0"),
+                ("unverified_count", "INTEGER NOT NULL DEFAULT 0"),
+                ("sources_discovered_count", "INTEGER NOT NULL DEFAULT 0"),
+                ("sources_evaluated_count", "INTEGER NOT NULL DEFAULT 0"),
+                ("extracted_claims_json", "TEXT NOT NULL DEFAULT '[]'"),
                 ("internal_conflicts_json", "TEXT NOT NULL DEFAULT '[]'"),
                 ("factual_checks_json", "TEXT NOT NULL DEFAULT '[]'"),
                 ("sources_json", "TEXT NOT NULL DEFAULT '[]'"),
-            ]
-            for col_name, col_def in migrations:
-                if col_name not in existing_cols:
+            ]:
+                if col_name not in fc_cols:
                     await db.execute(f"ALTER TABLE fact_checks ADD COLUMN {col_name} {col_def};")
 
             await db.commit()
@@ -131,11 +163,20 @@ class DatabaseEngine:
             )
             await db.executemany(
                 """
-                INSERT INTO chunks (id, document_id, chunk_index, page_number, content, created_at)
-                VALUES (?, ?, ?, ?, ?, ?)
+                INSERT INTO chunks (id, document_id, chunk_index, page_number, section_heading, paragraph_index, content, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 [
-                    (c.id, c.document_id, c.chunk_index, c.page_number, c.content, c.created_at)
+                    (
+                        c.id,
+                        c.document_id,
+                        c.chunk_index,
+                        c.page_number,
+                        c.section_heading,
+                        c.paragraph_index,
+                        c.content,
+                        c.created_at,
+                    )
                     for c in chunks
                 ],
             )
@@ -176,7 +217,7 @@ class DatabaseEngine:
 
             async with db.execute(
                 """
-                SELECT id, document_id, chunk_index, page_number, content, created_at
+                SELECT id, document_id, chunk_index, page_number, section_heading, paragraph_index, content, created_at
                 FROM chunks
                 WHERE document_id = ?
                 ORDER BY chunk_index ASC
@@ -221,7 +262,7 @@ class DatabaseEngine:
                 fts_match = " OR ".join(f'"{w}"*' for w in words)
                 sql = """
                     SELECT c.id AS chunk_id, c.document_id, d.title AS document_title,
-                           c.chunk_index, c.page_number, c.content,
+                           c.chunk_index, c.page_number, c.section_heading, c.content,
                            bm25(chunks_fts) AS rank
                     FROM chunks_fts fts
                     JOIN chunks c ON fts.chunk_id = c.id
@@ -244,7 +285,7 @@ class DatabaseEngine:
             if not rows:
                 fb_sql = """
                     SELECT c.id AS chunk_id, c.document_id, d.title AS document_title,
-                           c.chunk_index, c.page_number, c.content, 0.0 AS rank
+                           c.chunk_index, c.page_number, c.section_heading, c.content, 0.0 AS rank
                     FROM chunks c
                     JOIN documents d ON c.document_id = d.id
                 """
@@ -267,10 +308,14 @@ class DatabaseEngine:
                 """
                 INSERT INTO fact_checks (
                     id, document_id, summary, provider_used, domain_detected, mode,
-                    status_note, internal_conflicts_json, factual_checks_json,
+                    status_note, coverage_note, total_claims_extracted, total_claims_checked,
+                    confirmed_contradictions_count, potential_inconsistencies_count,
+                    external_errors_count, supported_count, unverified_count,
+                    sources_discovered_count, sources_evaluated_count,
+                    extracted_claims_json, internal_conflicts_json, factual_checks_json,
                     items_json, sources_json, wikipedia_sources_json, created_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     report.id,
@@ -280,6 +325,17 @@ class DatabaseEngine:
                     report.domain_detected,
                     report.mode,
                     report.status_note,
+                    report.coverage_note,
+                    report.total_claims_extracted,
+                    report.total_claims_checked,
+                    report.confirmed_contradictions_count,
+                    report.potential_inconsistencies_count,
+                    report.external_errors_count,
+                    report.supported_count,
+                    report.unverified_count,
+                    report.sources_discovered_count,
+                    report.sources_evaluated_count,
+                    json.dumps([c.model_dump() for c in report.extracted_claims]),
                     json.dumps([i.model_dump() for i in report.internal_conflicts]),
                     json.dumps([i.model_dump() for i in report.factual_checks]),
                     json.dumps([i.model_dump() for i in report.items]),
@@ -308,16 +364,23 @@ class DatabaseEngine:
                     return None
                 data = dict(row)
                 items = [FactCheckClaimItem(**i) for i in json.loads(data.get("items_json") or "[]")]
-                internal_raw = json.loads(data.get("internal_conflicts_json") or "[]")
-                factual_raw = json.loads(data.get("factual_checks_json") or "[]")
-
-                internal_conflicts = [FactCheckClaimItem(**i) for i in internal_raw]
-                factual_checks = [FactCheckClaimItem(**i) for i in factual_raw]
-
+                internal_conflicts = [
+                    FactCheckClaimItem(**i) for i in json.loads(data.get("internal_conflicts_json") or "[]")
+                ]
+                factual_checks = [
+                    FactCheckClaimItem(**i) for i in json.loads(data.get("factual_checks_json") or "[]")
+                ]
                 if not internal_conflicts and not factual_checks and items:
-                    internal_conflicts = [i for i in items if i.status == FactCheckStatus.INTERNAL_CONFLICT]
-                    factual_checks = [i for i in items if i.status != FactCheckStatus.INTERNAL_CONFLICT]
+                    internal_conflicts = [
+                        i for i in items if i.status in (FactCheckStatus.INTERNAL_CONFLICT, FactCheckStatus.POTENTIAL_INCONSISTENCY)
+                    ]
+                    factual_checks = [
+                        i for i in items if i.status not in (FactCheckStatus.INTERNAL_CONFLICT, FactCheckStatus.POTENTIAL_INCONSISTENCY)
+                    ]
 
+                extracted = [
+                    ExtractedClaim(**c) for c in json.loads(data.get("extracted_claims_json") or "[]")
+                ]
                 sources = [AuthoritativeSource(**s) for s in json.loads(data.get("sources_json") or "[]")]
                 wiki_raw = json.loads(data.get("wikipedia_sources_json") or "[]")
 
@@ -329,6 +392,17 @@ class DatabaseEngine:
                     domain_detected=data.get("domain_detected") or "GENERAL",
                     mode=data.get("mode") or "ai",
                     status_note=data.get("status_note"),
+                    coverage_note=data.get("coverage_note"),
+                    total_claims_extracted=int(data.get("total_claims_extracted") or 0),
+                    total_claims_checked=int(data.get("total_claims_checked") or 0),
+                    confirmed_contradictions_count=int(data.get("confirmed_contradictions_count") or 0),
+                    potential_inconsistencies_count=int(data.get("potential_inconsistencies_count") or 0),
+                    external_errors_count=int(data.get("external_errors_count") or 0),
+                    supported_count=int(data.get("supported_count") or 0),
+                    unverified_count=int(data.get("unverified_count") or 0),
+                    sources_discovered_count=int(data.get("sources_discovered_count") or 0),
+                    sources_evaluated_count=int(data.get("sources_evaluated_count") or 0),
+                    extracted_claims=extracted,
                     internal_conflicts=internal_conflicts,
                     factual_checks=factual_checks,
                     items=items or [*internal_conflicts, *factual_checks],
@@ -342,7 +416,7 @@ class DatabaseEngine:
             db.row_factory = aiosqlite.Row
             async with db.execute(
                 """
-                SELECT id, title, substr(raw_text, 1, 800) AS excerpt
+                SELECT id, title, substr(raw_text, 1, 1000) AS excerpt
                 FROM documents
                 WHERE id != ?
                 ORDER BY created_at DESC

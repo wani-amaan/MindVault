@@ -1337,3 +1337,45 @@ textarea {
 .landing-cta-row .btn-primary:hover svg {
   transform: translateX(3px);
 }
+
+.fact-card.status-POTENTIAL_INCONSISTENCY {
+  border-left-color: #d97706;
+}
+
+.badge-POTENTIAL_INCONSISTENCY {
+  background-color: rgba(217, 119, 6, 0.14);
+  color: #b45309;
+}
+
+.mv-app[data-theme="dark"] .badge-POTENTIAL_INCONSISTENCY {
+  color: #fbbf24;
+}
+
+.coverage-metrics-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(165px, 1fr));
+  gap: 8px;
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+}
+
+.metric-chip {
+  background-color: var(--bg-subtle);
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.metric-chip span {
+  font-size: 0.74rem;
+  color: var(--text-muted);
+}
+
+.metric-chip strong {
+  font-size: 0.92rem;
+  color: var(--text-main);
+}

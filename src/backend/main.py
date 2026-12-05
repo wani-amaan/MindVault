@@ -18,7 +18,8 @@ from typing import Annotated, Any, Dict, List, Optional, Tuple
 
 import uvicorn
 from dotenv import load_dotenv
-from fastapi import FastAPI, File, HTTPException, Query, UploadFile
+import json
+from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 
 load_dotenv()
@@ -30,7 +31,7 @@ from src.backend.ai_router import (
 )
 from src.backend.database import DatabaseEngine
 from src.backend.fact_checker import DocumentFactChecker
-from src.backend.ingestion import ingest_file, ingest_plain_text
+from src.backend.ingestion import ingest_file_async, ingest_plain_text
 from src.backend.models import (
     ChatCitation,
     ChatRequest,
@@ -106,7 +107,16 @@ async def create_text_document(payload: TextIngestRequest) -> Dict[str, Any]:
 
 
 @app.post("/documents/upload", tags=["Documents"], status_code=201)
-async def upload_document(file: UploadFile = File(...)) -> Dict[str, Any]:
+async def upload_document(
+    file: UploadFile = File(...),
+    api_keys: Optional[str] = Form(None),
+) -> Dict[str, Any]:
+    parsed_keys: Optional[ProviderKeys] = None
+    if api_keys:
+        try:
+            parsed_keys = ProviderKeys(**json.loads(api_keys))
+        except Exception:
+            parsed_keys = None
     filename = file.filename or "upload.txt"
     suffix = Path(filename).suffix.lower()
     if suffix not in {".pdf", ".txt", ".md"}:
@@ -135,7 +145,14 @@ async def upload_document(file: UploadFile = File(...)) -> Dict[str, Any]:
 
     try:
         try:
-            doc, chunks = await asyncio.to_thread(ingest_file, tmp_path, filename)
+            async def _ocr_cb(img_bytes: bytes, mime: str) -> str:
+                return await _router.extract_text_from_image_bytes(
+                    img_bytes, mime_type=mime, ui_keys=parsed_keys
+                )
+
+            doc, chunks = await ingest_file_async(
+                tmp_path, original_filename=filename, ocr_callback=_ocr_cb
+            )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
 
@@ -241,6 +258,13 @@ async def export_fact_check_markdown(doc_id: str) -> Dict[str, Any]:
         f"- **Domain:** {report.domain_detected}",
         f"- **Mode:** {report.mode}",
         f"- **Provider:** {report.provider_used}",
+        f"- **Claims Extracted / Checked:** {report.total_claims_extracted} / {report.total_claims_checked}",
+        f"- **Confirmed Contradictions:** {report.confirmed_contradictions_count}",
+        f"- **Potential Inconsistencies:** {report.potential_inconsistencies_count}",
+        f"- **External Factual Errors:** {report.external_errors_count}",
+        f"- **Supported / Unverified:** {report.supported_count} / {report.unverified_count}",
+        f"- **Sources Discovered / Evaluated:** {report.sources_discovered_count} / {report.sources_evaluated_count}",
+        f"- **Coverage Note:** {report.coverage_note or 'Full scope evaluated.'}",
         "",
         "## Summary",
         report.summary,
@@ -278,7 +302,7 @@ async def export_fact_check_markdown(doc_id: str) -> Dict[str, Any]:
     if report.sources:
         lines.append("## Authoritative Sources Checked")
         for s in report.sources:
-            lines.append(f"- [{s.authority_tier}] [{s.source_name}: {s.title}]({s.url})")
+            lines.append(f"- [{s.authority_tier} | {s.evaluation_status}] [{s.source_name}: {s.title}]({s.url})")
         lines.append("")
 
     markdown = "\n".join(lines)

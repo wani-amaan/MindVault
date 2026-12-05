@@ -1,6 +1,7 @@
-"""Unit tests for domain classification, URL filtering, and source tier ranking."""
+"""Unit tests for domain classification, URL filtering, OpenAlex evaluation, and multi-topic retrieval."""
 from __future__ import annotations
 
+import httpx
 import pytest
 
 import src.backend.authoritative_sources as auth_mod
@@ -42,6 +43,62 @@ def test_blocked_domains_and_tier_classification() -> None:
 
 
 @pytest.mark.asyncio
+async def test_openalex_evaluates_underlying_journal_and_reconstructs_abstract(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class MockClient:
+        async def get(self, url: str, params=None):
+            req = httpx.Request("GET", url)
+            return httpx.Response(
+                200,
+                request=req,
+                json={
+                    "results": [
+                        {
+                            "title": "Atmospheric Carbon Dioxide History",
+                            "publication_year": 2016,
+                            "doi": "https://doi.org/10.1146/annurev-resource-100815-095343",
+                            "cited_by_count": 42,
+                            "primary_location": {
+                                "source": {
+                                    "display_name": "Annual Review of Resource Economics",
+                                    "type": "journal",
+                                }
+                            },
+                            "abstract_inverted_index": {
+                                "Preindustrial": [0],
+                                "CO2": [1],
+                                "concentrations": [2],
+                                "averaged": [3],
+                                "280": [4],
+                                "ppm.": [5],
+                            },
+                        },
+                        {
+                            "title": "Unvetted Repository Note",
+                            "publication_year": 2020,
+                            "doi": "https://openalex.org/W999",
+                            "cited_by_count": 0,
+                            "primary_location": {"source": None},
+                            "abstract_inverted_index": None,
+                        },
+                    ]
+                },
+            )
+
+    sources = await auth_mod.fetch_openalex(MockClient(), "atmospheric CO2")
+    assert len(sources) == 2
+    assert sources[0].source_name == "Annual Review of Resource Economics"
+    assert sources[0].discovery_platform == "OpenAlex"
+    assert sources[0].authority_tier == "TIER_1_INSTITUTIONAL"
+    assert "Preindustrial CO2 concentrations averaged 280 ppm." in sources[0].extract
+
+    # Unindexed repository without journal metadata must NOT be treated as Tier 1 authority
+    assert sources[1].authority_tier == "TIER_3_INDEX"
+    assert sources[1].evaluation_status == "DISCOVERED"
+
+
+@pytest.mark.asyncio
 async def test_gather_ranks_institutional_ahead_of_wikipedia_and_blocks_social(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -51,10 +108,14 @@ async def test_gather_ranks_institutional_ahead_of_wikipedia_and_blocks_social(
                 title="Medical Paper",
                 url="https://pubmed.ncbi.nlm.nih.gov/999/",
                 extract="Peer-reviewed clinical abstract.",
-                source_name="PubMed (NCBI)",
+                source_name="New England Journal of Medicine",
+                discovery_platform="PubMed (NCBI)",
                 authority_tier="TIER_1_INSTITUTIONAL",
             )
         ]
+
+    async def mock_empty(client, *args, **kwargs):
+        return []
 
     async def mock_ddg(client, query, domain):
         return [
@@ -74,11 +135,14 @@ async def test_gather_ranks_institutional_ahead_of_wikipedia_and_blocks_social(
                 url="https://en.wikipedia.org/wiki/Clinical_trial",
                 extract="Encyclopedia summary.",
                 source_name="Wikipedia",
+                discovery_platform="Wikipedia REST",
                 authority_tier="TIER_2_REFERENCE",
             )
         ]
 
     monkeypatch.setattr(auth_mod, "fetch_pubmed", mock_pubmed)
+    monkeypatch.setattr(auth_mod, "fetch_openalex", mock_empty)
+    monkeypatch.setattr(auth_mod, "fetch_crossref", mock_empty)
     monkeypatch.setattr(auth_mod, "fetch_ddg_reference", mock_ddg)
     monkeypatch.setattr(auth_mod, "fetch_wikipedia", mock_wiki)
 
@@ -89,5 +153,5 @@ async def test_gather_ranks_institutional_ahead_of_wikipedia_and_blocks_social(
     assert domain == DocumentDomain.MEDICINE_HEALTH
     assert all("youtube.com" not in s.url for s in sources)
     assert sources[0].authority_tier == "TIER_1_INSTITUTIONAL"
-    assert sources[0].source_name == "PubMed (NCBI)"
+    assert sources[0].source_name == "New England Journal of Medicine"
     assert any(s.source_name == "Wikipedia" for s in sources)

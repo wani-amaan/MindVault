@@ -117,6 +117,8 @@ function formatStatusLabel(status: FactCheckStatus): string {
       return "Factually Inconsistent";
     case "INTERNAL_CONFLICT":
       return "Internal Conflict";
+    case "POTENTIAL_INCONSISTENCY":
+      return "Potential Inconsistency";
     default:
       return "Unverified";
   }
@@ -422,7 +424,7 @@ export function App() {
     setIngestLoading(true);
     setIngestMessage(null);
     try {
-      const created = await MindVaultAPI.uploadFile(file);
+      const created = await MindVaultAPI.uploadFile(file, buildKeysPayload());
       setIngestMessage({
         type: "ok",
         text: `Added "${created.title}" (${created.chunk_count} sections).`,
@@ -583,7 +585,7 @@ export function App() {
     if (factReport.internal_conflicts && factReport.internal_conflicts.length > 0) {
       return factReport.internal_conflicts;
     }
-    return (factReport.items || []).filter((i) => i.status === "INTERNAL_CONFLICT");
+    return (factReport.items || []).filter((i) => i.status === "INTERNAL_CONFLICT" || i.status === "POTENTIAL_INCONSISTENCY");
   }, [factReport]);
 
   const factualChecks = useMemo(() => {
@@ -591,7 +593,7 @@ export function App() {
     if (factReport.factual_checks && factReport.factual_checks.length > 0) {
       return factReport.factual_checks;
     }
-    return (factReport.items || []).filter((i) => i.status !== "INTERNAL_CONFLICT");
+    return (factReport.items || []).filter((i) => i.status !== "INTERNAL_CONFLICT" && i.status !== "POTENTIAL_INCONSISTENCY");
   }, [factReport]);
 
   const factualCounts = useMemo(() => {
@@ -1107,6 +1109,38 @@ export function App() {
                           </div>
                         </div>
                         <p>{factReport.summary}</p>
+                        {factReport.coverage_note && (
+                          <p className="muted-text" style={{ marginTop: 8 }}>
+                            {factReport.coverage_note}
+                          </p>
+                        )}
+                        <div className="coverage-metrics-grid">
+                          <div className="metric-chip">
+                            <span>Claims Extracted / Checked</span>
+                            <strong>
+                              {factReport.total_claims_extracted ?? 0} / {factReport.total_claims_checked ?? 0}
+                            </strong>
+                          </div>
+                          <div className="metric-chip">
+                            <span>Confirmed Conflicts</span>
+                            <strong>{factReport.confirmed_contradictions_count ?? internalConflicts.length}</strong>
+                          </div>
+                          <div className="metric-chip">
+                            <span>Potential Inconsistencies</span>
+                            <strong>{factReport.potential_inconsistencies_count ?? 0}</strong>
+                          </div>
+                          <div className="metric-chip">
+                            <span>External Errors</span>
+                            <strong>{factReport.external_errors_count ?? factualCounts.FACTUALLY_INCONSISTENT}</strong>
+                          </div>
+                          <div className="metric-chip">
+                            <span>Sources Discovered / Evaluated</span>
+                            <strong>
+                              {factReport.sources_discovered_count ?? factReport.sources.length} /{" "}
+                              {factReport.sources_evaluated_count ?? factReport.sources.length}
+                            </strong>
+                          </div>
+                        </div>
                       </div>
 
                       {/* TWO-COLUMN SIDE-BY-SIDE REPORT */}
@@ -1232,12 +1266,24 @@ export function App() {
                                 className="source-ref-card"
                               >
                                 <div className="source-ref-top">
-                                  <strong>{src.source_name}</strong>
-                                  <span className="tier-pill">
-                                    {src.authority_tier === "TIER_1_INSTITUTIONAL"
-                                      ? "Tier 1 - Institutional"
-                                      : "Tier 2 - Reference"}
-                                  </span>
+                                  <strong>
+                                    {src.source_name}
+                                    {src.discovery_platform && src.discovery_platform !== src.source_name
+                                      ? ` (via ${src.discovery_platform})`
+                                      : ""}
+                                  </strong>
+                                  <div className="header-controls">
+                                    {src.evaluation_status && (
+                                      <span className="tier-pill">{src.evaluation_status}</span>
+                                    )}
+                                    <span className="tier-pill">
+                                      {src.authority_tier === "TIER_1_INSTITUTIONAL"
+                                        ? "Tier 1"
+                                        : src.authority_tier === "TIER_3_INDEX"
+                                          ? "Tier 3 - Index"
+                                          : "Tier 2"}
+                                    </span>
+                                  </div>
                                 </div>
                                 <div className="source-ref-title">{src.title}</div>
                               </a>

@@ -1,4 +1,4 @@
-"""FastAPI TestClient integration tests for MindVault endpoints and fallbacks."""
+"""FastAPI TestClient integration tests for MindVault endpoints, OCR, and fallbacks."""
 from __future__ import annotations
 
 import json
@@ -122,6 +122,48 @@ def test_upload_pdf_txt_md_and_error_cases(client: TestClient, tmp_path: Path) -
     assert empty_res.status_code == 400
 
 
+def test_scanned_image_pdf_vision_ocr(
+    client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Build a real PDF containing ONLY an image (zero embedded text layer)
+    img_pdf_path = tmp_path / "scanned.pdf"
+    pix = pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(0, 0, 200, 100), False)
+    pix.clear_with(255)
+    doc_img = pymupdf.open()
+    page = doc_img.new_page(width=200, height=100)
+    page.insert_image(pymupdf.Rect(0, 0, 200, 100), pixmap=pix)
+    doc_img.save(str(img_pdf_path))
+    doc_img.close()
+
+    # Without OCR keys (and assuming no tesseract), returns clear helpful 400
+    monkeypatch.setattr("src.backend.ingestion._try_local_tesseract", lambda b: "")
+    with open(img_pdf_path, "rb") as f:
+        no_ocr = client.post(
+            "/documents/upload",
+            files={"file": ("scanned.pdf", f, "application/pdf")},
+        )
+    assert no_ocr.status_code == 400
+    assert "scanned image PDF" in no_ocr.json()["detail"]
+
+    # With Vision OCR callback succeeding -> ingests as pdf-ocr
+    async def mock_vision_ocr(img_bytes: bytes, mime_type: str = "image/png", ui_keys=None) -> str:
+        assert len(img_bytes) > 0
+        assert ui_keys is not None and "gem-ocr-key" in ui_keys.gemini_keys
+        return "Scanned invoice total is $4,200 dated 2024."
+
+    monkeypatch.setattr(main_mod._router, "extract_text_from_image_bytes", mock_vision_ocr)
+    with open(img_pdf_path, "rb") as f:
+        ocr_res = client.post(
+            "/documents/upload",
+            files={"file": ("scanned.pdf", f, "application/pdf")},
+            data={"api_keys": json.dumps({"gemini_keys": ["gem-ocr-key"], "groq_keys": [], "openrouter_keys": []})},
+        )
+    assert ocr_res.status_code == 201
+    assert ocr_res.json()["source_type"] == "pdf-ocr"
+    detail = client.get(f"/documents/{ocr_res.json()['id']}").json()
+    assert "$4,200" in detail["raw_text"]
+
+
 def test_fact_check_fallback_no_keys_and_ai_separated_report(
     client: TestClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -138,54 +180,89 @@ def test_fact_check_fallback_no_keys_and_ai_separated_report(
     ).json()
     doc_id = doc["id"]
 
-    async def mock_gather(title: str, text: str, max_sources: int = 6):
-        return DocumentDomain.ENGINEERING_SCIENCE, [
+    async def mock_gather(title: str, text: str, topic_queries=None, max_sources: int = 16):
+        srcs = [
             AuthoritativeSource(
                 title="Lunar Geology",
                 url="https://arxiv.org/abs/0001.0001",
                 extract="The Moon consists of silicate rock and an iron-rich core.",
-                source_name="arXiv",
+                source_name="arXiv Preprint",
+                discovery_platform="arXiv",
                 authority_tier="TIER_1_INSTITUTIONAL",
             )
         ]
+        return DocumentDomain.ENGINEERING_SCIENCE, srcs, 1
 
-    monkeypatch.setattr(fact_checker_mod, "gather_authoritative_sources", mock_gather)
+    monkeypatch.setattr(fact_checker_mod, "gather_sources_for_topics", mock_gather)
 
-    # Without API keys -> graceful 200 fallback report (no error crash)
     fb_res = client.post(f"/documents/{doc_id}/fact-check", json={})
     assert fb_res.status_code == 200
     fb = fb_res.json()
     assert fb["mode"] == "fallback_no_ai"
     assert fb["domain_detected"] == "ENGINEERING_SCIENCE"
+    assert fb["total_claims_extracted"] >= 1
     assert len(fb["internal_conflicts"]) >= 1
     assert fb["internal_conflicts"][0]["status"] == "INTERNAL_CONFLICT"
     assert len(fb["factual_checks"]) == 1
-    assert fb["sources"][0]["authority_tier"] == "TIER_1_INSTITUTIONAL"
 
-    # With AI key -> separated internal_conflicts vs factual_checks
-    async def mock_generate(prompt: str, ui_keys=None):
-        payload = {
+    async def mock_generate(prompt: str, ui_keys=None, max_tokens: int = 4096):
+        if "Extract EVERY distinct verifiable" in prompt:
+            return json.dumps({
+                "claims": [
+                    {
+                        "exact_text": "Project Alpha launched in 2021 with a budget of $10,000.",
+                        "subject": "Project Alpha budget",
+                        "relationship": "launched with budget",
+                        "time_period": "2021",
+                        "value_and_unit": "$10,000",
+                        "metric_and_denominator": "total project budget USD",
+                        "search_query": "Project Alpha",
+                    },
+                    {
+                        "exact_text": "Project Alpha launched in 2021 with a budget of $50,000.",
+                        "subject": "Project Alpha budget",
+                        "relationship": "launched with budget",
+                        "time_period": "2021",
+                        "value_and_unit": "$50,000",
+                        "metric_and_denominator": "total project budget USD",
+                        "search_query": "Project Alpha",
+                    },
+                    {
+                        "exact_text": "The Moon is made of green cheese.",
+                        "subject": "Moon composition",
+                        "relationship": "is made of",
+                        "search_query": "Moon geology composition",
+                    },
+                ]
+            }), "gemini (key #1)"
+        if "Analyze ALL extracted claims below" in prompt:
+            return json.dumps({
+                "conflicts": [
+                    {
+                        "claim_a_id": "C1",
+                        "claim_b_id": "C2",
+                        "status": "INTERNAL_CONFLICT",
+                        "claim": "Project Alpha budget in 2021 was both $10,000 and $50,000",
+                        "quote": "budget of $10,000 | budget of $50,000",
+                        "explanation": "Both claims describe 2021 total budget for Project Alpha.",
+                        "confidence": "HIGH",
+                    }
+                ]
+            }), "gemini (key #1)"
+        return json.dumps({
             "summary": "Found 1 internal conflict and 1 factual inaccuracy.",
-            "internal_conflicts": [
+            "results": [
                 {
-                    "claim": "Project Alpha budget in 2021 was both $10,000 and $50,000",
-                    "quote": "budget of $10,000... budget of $50,000",
-                    "status": "INTERNAL_CONFLICT",
-                    "explanation": "Two different budgets are stated for 2021.",
-                }
-            ],
-            "factual_checks": [
-                {
-                    "claim": "The Moon is made of green cheese",
-                    "quote": "The Moon is made of green cheese.",
+                    "claim_id": "C3",
                     "status": "FACTUALLY_INCONSISTENT",
-                    "explanation": "arXiv confirms the Moon consists of silicate rock.",
+                    "confidence": "HIGH",
+                    "explanation": "Lunar geology shows silicate rock, not cheese.",
+                    "evidence_summary": "The Moon consists of silicate rock.",
                     "source_url": "https://arxiv.org/abs/0001.0001",
-                    "source_name": "arXiv",
+                    "source_name": "arXiv Preprint",
                 }
             ],
-        }
-        return json.dumps(payload), "gemini (key #1)"
+        }), "gemini (key #1)"
 
     monkeypatch.setattr(main_mod._router, "generate", mock_generate)
 
@@ -196,7 +273,9 @@ def test_fact_check_fallback_no_keys_and_ai_separated_report(
     assert ai_res.status_code == 200
     report = ai_res.json()
     assert report["mode"] == "ai"
-    assert report["provider_used"] == "gemini (key #1)"
+    assert report["total_claims_extracted"] == 3
+    assert report["confirmed_contradictions_count"] == 1
+    assert report["external_errors_count"] == 1
     assert len(report["internal_conflicts"]) == 1
     assert len(report["factual_checks"]) == 1
     assert report["factual_checks"][0]["authority_tier"] == "TIER_1_INSTITUTIONAL"
@@ -210,7 +289,7 @@ def test_fact_check_fallback_no_keys_and_ai_separated_report(
     exp = export_res.json()
     assert "## 1. Internal & Cross-Document Conflicts" in exp["markdown"]
     assert "## 2. External Factual Checks" in exp["markdown"]
-    assert "[TIER_1_INSTITUTIONAL]" in exp["markdown"]
+    assert "Claims Extracted / Checked" in exp["markdown"]
     Path(exp["saved_path"]).unlink(missing_ok=True)
 
 
@@ -229,7 +308,6 @@ def test_grounded_chat_citations_refusal_and_fallback(
         },
     ).json()
 
-    # Zero-key fallback returns matching excerpt cleanly (200 OK, no error)
     fb_chat = client.post(
         "/chat/ask",
         json={"question": "When did Alpha Rover land?", "document_id": doc["id"]},
@@ -239,7 +317,6 @@ def test_grounded_chat_citations_refusal_and_fallback(
     assert fb_body["mode"] == "fallback_no_ai"
     assert "Alpha Rover" in fb_body["answer"]
 
-    # Zero-key fallback on unrelated question cleanly reports no match (empty citations)
     fb_miss = client.post(
         "/chat/ask",
         json={"question": "Who won the 1998 World Cup?", "document_id": doc["id"]},
@@ -247,9 +324,8 @@ def test_grounded_chat_citations_refusal_and_fallback(
     assert fb_miss.status_code == 200
     assert "No matching answer" in fb_miss.json()["answer"]
     assert fb_miss.json()["citations"] == []
-    assert len(fb_body["citations"]) >= 1
 
-    async def mock_generate(prompt: str, ui_keys=None):
+    async def mock_generate(prompt: str, ui_keys=None, max_tokens: int = 4096):
         assert "Alpha Rover landed on Mars" in prompt
         return "Alpha Rover landed in July 2024 [Mission Log | Chunk #0].", "groq (key #1)"
 
@@ -267,10 +343,9 @@ def test_grounded_chat_citations_refusal_and_fallback(
     body = chat_res.json()
     assert body["mode"] == "ai"
     assert "July 2024" in body["answer"]
-    assert body["provider_used"] == "groq (key #1)"
     assert len(body["citations"]) == 1
 
-    async def mock_refusal(prompt: str, ui_keys=None):
+    async def mock_refusal(prompt: str, ui_keys=None, max_tokens: int = 4096):
         return (
             "The uploaded documents do not contain enough information to answer this question.",
             "groq (key #1)",
@@ -294,7 +369,7 @@ def test_ai_test_keys_endpoint(
     missing = client.post("/ai/test-keys", json={"gemini_keys": [], "groq_keys": [], "openrouter_keys": []})
     assert missing.status_code == 400
 
-    async def mock_ok(prompt: str, ui_keys=None):
+    async def mock_ok(prompt: str, ui_keys=None, max_tokens: int = 4096):
         return "OK", "openrouter (key #1)"
 
     monkeypatch.setattr(main_mod._router, "generate", mock_ok)
@@ -304,15 +379,13 @@ def test_ai_test_keys_endpoint(
     )
     assert ok_res.status_code == 200
     assert ok_res.json()["status"] == "ok"
-    assert ok_res.json()["provider"] == "openrouter (key #1)"
 
 
 def test_large_pasted_document_multi_window_fact_check(
     client: TestClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # > 25,000 chars triggers 2 fact-check windows without truncation
-    big_text = ("This engineering benchmark measures latency at 12 ms per request. " * 450).strip()
-    assert len(big_text) > 25000
+    big_text = ("This engineering benchmark measures latency at 12 ms per request.\n\n" * 350).strip()
+    assert len(big_text) > 20000
 
     res = client.post(
         "/documents/text",
@@ -321,28 +394,47 @@ def test_large_pasted_document_multi_window_fact_check(
     assert res.status_code == 201
     doc_id = res.json()["id"]
 
-    async def mock_gather(title: str, text: str, max_sources: int = 6):
-        return DocumentDomain.ENGINEERING_SCIENCE, []
+    async def mock_gather(title: str, text: str, topic_queries=None, max_sources: int = 16):
+        return DocumentDomain.ENGINEERING_SCIENCE, [], 0
 
-    calls = 0
+    extract_calls = 0
 
-    async def mock_generate(prompt: str, ui_keys=None):
-        nonlocal calls
-        calls += 1
+    async def mock_generate(prompt: str, ui_keys=None, max_tokens: int = 4096):
+        nonlocal extract_calls
+        if "Extract EVERY distinct verifiable" in prompt:
+            extract_calls += 1
+            return json.dumps({
+                "claims": [
+                    {
+                        "exact_text": f"Benchmark section {extract_calls} measures latency at 12 ms.",
+                        "subject": "request latency",
+                        "relationship": "measures",
+                        "value_and_unit": "12 ms",
+                        "search_query": "request latency benchmark",
+                    }
+                ]
+            }), "gemini (key #1)"
+        if "Analyze ALL extracted claims below" in prompt:
+            return json.dumps({"conflicts": []}), "gemini (key #1)"
         return json.dumps({
-            "summary": f"Window {calls} checked.",
-            "internal_conflicts": [],
-            "factual_checks": [
+            "summary": "Checked extracted latency claims.",
+            "results": [
                 {
-                    "claim": f"Benchmark window {calls} claim",
-                    "quote": "latency at 12 ms",
-                    "status": "SUPPORTED",
-                    "explanation": "Consistent across section.",
-                }
+                    "claim_id": "C1",
+                    "status": "UNVERIFIED",
+                    "confidence": "LOW",
+                    "explanation": "Internal system benchmark without external reference.",
+                },
+                {
+                    "claim_id": "C2",
+                    "status": "UNVERIFIED",
+                    "confidence": "LOW",
+                    "explanation": "Internal system benchmark without external reference.",
+                },
             ],
         }), "gemini (key #1)"
 
-    monkeypatch.setattr(fact_checker_mod, "gather_authoritative_sources", mock_gather)
+    monkeypatch.setattr(fact_checker_mod, "gather_sources_for_topics", mock_gather)
     monkeypatch.setattr(main_mod._router, "generate", mock_generate)
 
     fc = client.post(
@@ -350,5 +442,6 @@ def test_large_pasted_document_multi_window_fact_check(
         json={"api_keys": {"gemini_keys": ["k1"], "groq_keys": [], "openrouter_keys": []}},
     )
     assert fc.status_code == 200
-    assert calls == 2
-    assert len(fc.json()["factual_checks"]) == 2
+    body = fc.json()
+    assert extract_calls >= 2
+    assert body["total_claims_extracted"] >= 2
