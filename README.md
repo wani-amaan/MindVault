@@ -107,7 +107,7 @@ MindVault checks UI keys first, then `.env` keys, falls back across active model
 
 ## Limitations & Troubleshooting
 
-- **Fact-Check Character Window:** Extracts claims from up to the first `100,000` characters per document (verifying up to `60` claims); Document Chat searches all stored sections.
+- **Full-Document Verification Runtime:** Fact-Check processes the entire extracted text and all extracted claims across sequential batches; very large documents (100+ pages) make multiple API requests and may take a few minutes depending on provider rate limits.
 - **External Sources:** Queries open public APIs without requiring paid search keys, so paywalled full-text papers are not retrieved.
 - **Port `8765` in use:** Close any running Python backend window before restarting `start_mindvault.bat` or `python -m src.backend.main`.
 

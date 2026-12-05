@@ -33,9 +33,9 @@ from src.backend.models import (
 )
 from src.backend.ingestion import split_into_chunks
 
-MAX_EXTRACTION_CHARS = 100000
+MAX_EXTRACTION_CHARS: Optional[int] = None
 EXTRACTION_BATCH_CHARS = 10000
-MAX_CLAIMS_TO_VERIFY = 60
+MAX_CLAIMS_TO_VERIFY: Optional[int] = None
 
 EXTRACT_CLAIMS_PROMPT = """Extract EVERY distinct verifiable factual, numerical, historical, scientific, or causal claim from the document sections below. Do NOT summarize or skip claims.
 
@@ -241,7 +241,7 @@ def _extract_non_year_numbers(sentence: str) -> List[str]:
 
 def detect_local_internal_conflicts(doc_text: str) -> List[FactCheckClaimItem]:
     """Deterministic fallback scanner with time-range & metric compatibility checks."""
-    sentences = _extract_sentences(doc_text)[:500]
+    sentences = _extract_sentences(doc_text)
     conflicts: List[FactCheckClaimItem] = []
     seen_pairs = set()
 
@@ -312,8 +312,6 @@ def _fallback_extract_claims(chunks: Sequence[ChunkRecord]) -> List[ExtractedCla
                 )
             )
             idx += 1
-            if idx > 80:
-                return claims
     return claims
 
 
@@ -354,7 +352,7 @@ class DocumentFactChecker:
         total_len = 0
 
         for ch in chunks:
-            if total_len >= MAX_EXTRACTION_CHARS:
+            if MAX_EXTRACTION_CHARS is not None and total_len >= MAX_EXTRACTION_CHARS:
                 break
             c_len = len(ch.content)
             if cur_batch and cur_len + c_len > EXTRACTION_BATCH_CHARS:
@@ -383,8 +381,13 @@ class DocumentFactChecker:
                 title=title,
                 sections_text="\n\n---\n\n".join(formatted),
             )
-            raw_out, used = await self.router.generate(prompt, ui_keys=ui_keys, max_tokens=4096)
-            provider_used = used
+            try:
+                raw_out, used = await self.router.generate(prompt, ui_keys=ui_keys, max_tokens=4096)
+                provider_used = used
+            except (NoAIKeysError, AllProvidersFailedError, json.JSONDecodeError):
+                if i == 0:
+                    raise
+                break
             parsed = _parse_json_payload(raw_out)
 
             default_page = batch[0].page_number
@@ -467,14 +470,52 @@ class DocumentFactChecker:
             return []
 
         claim_map = {c.claim_id: c for c in claims}
-        compact_claims = [c.model_dump() for c in claims[:100]]
-        prompt = CONTRADICTION_ANALYSIS_PROMPT.format(
-            claims_json=json.dumps(compact_claims, indent=1),
-            other_docs=other_docs_str,
-        )
-        raw_out, _ = await self.router.generate(prompt, ui_keys=ui_keys, max_tokens=4096)
-        parsed = _parse_json_payload(raw_out)
-        return self._enforce_compatibility_gate(parsed.get("conflicts") or [], claim_map)
+        compact_claims = [
+            {
+                "claim_id": c.claim_id,
+                "exact_text": c.exact_text[:220],
+                "subject": c.subject,
+                "relationship": c.relationship,
+                "time_period": c.time_period,
+                "value_and_unit": c.value_and_unit,
+                "metric_and_denominator": c.metric_and_denominator,
+                "geographic_scope": c.geographic_scope,
+                "section_heading": c.section_heading,
+                "page_number": c.page_number,
+            }
+            for c in claims
+        ]
+        if len(compact_claims) <= 150:
+            prompt = CONTRADICTION_ANALYSIS_PROMPT.format(
+                claims_json=json.dumps(compact_claims, indent=1),
+                other_docs=other_docs_str,
+            )
+            raw_out, _ = await self.router.generate(prompt, ui_keys=ui_keys, max_tokens=4096)
+            parsed = _parse_json_payload(raw_out)
+            return self._enforce_compatibility_gate(parsed.get("conflicts") or [], claim_map)
+
+        # For massive documents (>150 claims), group by subject + run overlapping passes
+        all_conflicts: List[FactCheckClaimItem] = []
+        seen_keys = set()
+        step = 100
+        win = 140
+        for start in range(0, len(compact_claims), step):
+            chunk_claims = compact_claims[start : start + win]
+            prompt = CONTRADICTION_ANALYSIS_PROMPT.format(
+                claims_json=json.dumps(chunk_claims, indent=1),
+                other_docs=other_docs_str,
+            )
+            try:
+                raw_out, _ = await self.router.generate(prompt, ui_keys=ui_keys, max_tokens=4096)
+                parsed = _parse_json_payload(raw_out)
+                for item in self._enforce_compatibility_gate(parsed.get("conflicts") or [], claim_map):
+                    key = item.claim.lower().strip()
+                    if key not in seen_keys:
+                        seen_keys.add(key)
+                        all_conflicts.append(item)
+            except (AllProvidersFailedError, json.JSONDecodeError):
+                continue
+        return all_conflicts
 
     async def _verify_claims_ai(
         self,
@@ -492,7 +533,7 @@ class DocumentFactChecker:
             else "(No external sources retrieved)"
         )
 
-        claims_to_check = list(claims[:MAX_CLAIMS_TO_VERIFY])
+        claims_to_check = list(claims[:MAX_CLAIMS_TO_VERIFY]) if MAX_CLAIMS_TO_VERIFY is not None else list(claims)
         batch_size = 18
         factual_items: List[FactCheckClaimItem] = []
         summaries: List[str] = []
@@ -647,7 +688,7 @@ class DocumentFactChecker:
             )
             topic_queries = ai_queries or extract_search_queries(title, raw_text, limit=8)
             domain, sources, discovered_count = await gather_sources_for_topics(
-                title, raw_text, topic_queries=topic_queries, max_sources=16
+                title, raw_text, topic_queries=topic_queries, max_sources=28
             )
 
             internal_conflicts = await self._analyze_contradictions_ai(
@@ -661,7 +702,7 @@ class DocumentFactChecker:
         except (NoAIKeysError, AllProvidersFailedError, json.JSONDecodeError) as exc:
             fallback_queries = extract_search_queries(title, raw_text, limit=8)
             domain, sources, discovered_count = await gather_sources_for_topics(
-                title, raw_text, topic_queries=fallback_queries, max_sources=14
+                title, raw_text, topic_queries=fallback_queries, max_sources=24
             )
             report = self._build_no_ai_fallback_report(
                 doc_id=doc_id,
@@ -689,11 +730,11 @@ class DocumentFactChecker:
         evaluated_cnt = sum(1 for s in sources if s.evaluation_status != "DISCOVERED")
 
         notes: List[str] = []
-        if len(raw_text) > MAX_EXTRACTION_CHARS:
+        if MAX_EXTRACTION_CHARS is not None and len(raw_text) > MAX_EXTRACTION_CHARS:
             notes.append(f"Document truncated at {MAX_EXTRACTION_CHARS:,} characters during extraction.")
-        if len(extracted_claims) > MAX_CLAIMS_TO_VERIFY:
+        if len(factual_checks) < len(extracted_claims):
             notes.append(
-                f"Verified {len(factual_checks)} of {len(extracted_claims)} extracted claims (cap: {MAX_CLAIMS_TO_VERIFY})."
+                f"Verified {len(factual_checks)} of {len(extracted_claims)} extracted claims."
             )
         if len(sources) < 10:
             notes.append(

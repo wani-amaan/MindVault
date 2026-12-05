@@ -129,7 +129,7 @@ def _reconstruct_openalex_abstract(inverted_index: Optional[Dict[str, List[int]]
     return " ".join(ordered)[:550]
 
 
-def extract_search_queries(title: str, text: str, limit: int = 8) -> List[str]:
+def extract_search_queries(title: str, text: str, limit: int = 16) -> List[str]:
     """Extracts diverse topic/entity queries across the document when no claim queries exist."""
     queries: List[str] = []
     # Prefer section headings first (skip generic hypothesis titles)
@@ -430,7 +430,7 @@ async def gather_sources_for_topics(
     for q in queries:
         if q.lower() not in {u.lower() for u in unique_queries}:
             unique_queries.append(q)
-    unique_queries = unique_queries[:8]
+    unique_queries = unique_queries[:16]
 
     collected: List[AuthoritativeSource] = []
     async with httpx.AsyncClient(timeout=6.0, headers={"User-Agent": USER_AGENT}) as client:

@@ -445,3 +445,71 @@ def test_large_pasted_document_multi_window_fact_check(
     body = fc.json()
     assert extract_calls >= 2
     assert body["total_claims_extracted"] >= 2
+
+
+def test_full_document_over_100k_chars_verified_without_cutoff(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # > 110,000 chars across multiple sections (must NOT stop at 100,000 chars)
+    part = ("Section statement verifying solar constant at 1361 W/m2.\n\n" * 400).strip()
+    huge_text = (part + "\n\n" + part + "\n\n" + part + "\n\n" + part + "\n\n" + part)
+    assert len(huge_text) > 110000
+
+    res = client.post(
+        "/documents/text",
+        json={"title": "Massive Full Book", "content": huge_text},
+    )
+    assert res.status_code == 201
+    doc_id = res.json()["id"]
+
+    async def mock_gather(title: str, text: str, topic_queries=None, max_sources: int = 28):
+        return DocumentDomain.ENGINEERING_SCIENCE, [], 0
+
+    batches_seen = 0
+
+    async def mock_generate(prompt: str, ui_keys=None, max_tokens: int = 4096):
+        nonlocal batches_seen
+        if "Extract EVERY distinct verifiable" in prompt:
+            batches_seen += 1
+            return json.dumps({
+                "claims": [
+                    {
+                        "exact_text": f"Batch {batches_seen} solar constant is 1361 W/m2.",
+                        "subject": "solar constant",
+                        "relationship": "equals",
+                        "value_and_unit": "1361 W/m2",
+                        "search_query": "solar irradiance constant",
+                    }
+                ]
+            }), "gemini (key #1)"
+        if "Analyze ALL extracted claims below" in prompt:
+            return json.dumps({"conflicts": []}), "gemini (key #1)"
+        parsed_req = json.loads(prompt.split("CLAIMS TO VERIFY:
+")[1].split("
+
+AUTHORITATIVE SOURCES:")[0])
+        return json.dumps({
+            "summary": "Verified full document.",
+            "results": [
+                {
+                    "claim_id": c["claim_id"],
+                    "status": "SUPPORTED",
+                    "confidence": "HIGH",
+                    "explanation": "Matches total solar irradiance measurements.",
+                }
+                for c in parsed_req
+            ],
+        }), "gemini (key #1)"
+
+    monkeypatch.setattr(fact_checker_mod, "gather_sources_for_topics", mock_gather)
+    monkeypatch.setattr(main_mod._router, "generate", mock_generate)
+
+    fc = client.post(
+        f"/documents/{doc_id}/fact-check",
+        json={"api_keys": {"gemini_keys": ["k1"], "groq_keys": [], "openrouter_keys": []}},
+    )
+    assert fc.status_code == 200
+    body = fc.json()
+    assert batches_seen >= 11
+    assert body["total_claims_extracted"] == batches_seen
+    assert body["total_claims_checked"] == batches_seen

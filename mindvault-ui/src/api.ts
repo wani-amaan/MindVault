@@ -175,9 +175,11 @@ export const MindVaultAPI = {
     docId: string,
     apiKeys?: ProviderKeysPayload
   ): Promise<FactCheckReport> => {
-    const res = await api.post(`/documents/${docId}/fact-check`, {
-      api_keys: apiKeys || null,
-    });
+    const res = await api.post(
+      `/documents/${docId}/fact-check`,
+      { api_keys: apiKeys || null },
+      { timeout: 600000 }
+    );
     return res.data;
   },
 
