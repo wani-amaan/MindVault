@@ -484,10 +484,7 @@ def test_full_document_over_100k_chars_verified_without_cutoff(
             }), "gemini (key #1)"
         if "Analyze ALL extracted claims below" in prompt:
             return json.dumps({"conflicts": []}), "gemini (key #1)"
-        parsed_req = json.loads(prompt.split("CLAIMS TO VERIFY:
-")[1].split("
-
-AUTHORITATIVE SOURCES:")[0])
+        parsed_req = json.loads(prompt.split("CLAIMS TO VERIFY:\n")[1].split("\n\nAUTHORITATIVE SOURCES:")[0])
         return json.dumps({
             "summary": "Verified full document.",
             "results": [

@@ -5,7 +5,7 @@
 [![Version](https://img.shields.io/badge/Version-v1.0.0-1f3a5f.svg)](CHANGELOG.md)
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/Python-3.12%2B-3776AB.svg)](pyproject.toml)
-[![Tests](https://img.shields.io/badge/Tests-25%20Passing-15803d.svg)](tests/)
+[![Tests](https://img.shields.io/badge/Tests-26%20Passing-15803d.svg)](tests/)
 
 MindVault is a local desktop and web app for reading PDFs and notes, checking them for internal contradictions and factual errors, and asking grounded questions with section citations.
 
@@ -126,7 +126,7 @@ MindVault/
 ??? mindvault-ui/
 ?   ??? src/                     # React 19 + TypeScript UI & Axios client
 ?   ??? src-tauri/               # Tauri v2 desktop shell
-??? tests/                       # 25 unit, integration & regression tests
+??? tests/                       # 26 unit, integration & regression tests
 ??? start_mindvault.bat          # Windows 1-click launcher
 ??? .env.example                 # Environment variable template
 ??? pyproject.toml               # Python dependencies & pytest config

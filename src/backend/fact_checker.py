@@ -371,7 +371,7 @@ class DocumentFactChecker:
         provider_used = ""
         claim_counter = 1
 
-        for batch in batches:
+        for batch_idx, batch in enumerate(batches):
             formatted = []
             for ch in batch:
                 hdr = f"[Page {ch.page_number} | Heading: {ch.section_heading or 'General'}]"
@@ -385,7 +385,7 @@ class DocumentFactChecker:
                 raw_out, used = await self.router.generate(prompt, ui_keys=ui_keys, max_tokens=4096)
                 provider_used = used
             except (NoAIKeysError, AllProvidersFailedError, json.JSONDecodeError):
-                if i == 0:
+                if batch_idx == 0:
                     raise
                 break
             parsed = _parse_json_payload(raw_out)
@@ -545,9 +545,14 @@ class DocumentFactChecker:
                 claims_json=json.dumps([c.model_dump() for c in batch], indent=1),
                 sources_context=sources_str,
             )
-            raw_out, used = await self.router.generate(prompt, ui_keys=ui_keys, max_tokens=4096)
-            provider_used = used
-            parsed = _parse_json_payload(raw_out)
+            try:
+                raw_out, used = await self.router.generate(prompt, ui_keys=ui_keys, max_tokens=4096)
+                provider_used = used
+                parsed = _parse_json_payload(raw_out)
+            except (NoAIKeysError, AllProvidersFailedError, json.JSONDecodeError):
+                if i == 0:
+                    raise
+                break
             s_part = str(parsed.get("summary") or "").strip()
             if s_part:
                 summaries.append(s_part)
