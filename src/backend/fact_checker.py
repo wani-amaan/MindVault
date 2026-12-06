@@ -1,14 +1,12 @@
 """
-fact_checker.py - Multi-Stage Fact-Checking & Contradiction Reasoning Engine
-Stage 1: Extract structured atomic claims across all document sections/chunks.
-Stage 2: Document-wide contradiction analysis with time-range & metric compatibility gates.
-Stage 3: Multi-topic authoritative source retrieval (targeting 10+ relevant sources when broad).
-Stage 4: Claim-by-claim verification with explicit coverage metrics and zero-key fallback.
+fact_checker.py - Structured Analytical Auditing, Math/Date Verification & Fact-Checking Engine
 """
 from __future__ import annotations
 
+import datetime as dt
 import json
 import re
+from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from src.backend.ai_router import (
@@ -19,9 +17,12 @@ from src.backend.ai_router import (
 from src.backend.authoritative_sources import (
     extract_search_queries,
     gather_sources_for_topics,
+    is_externally_verifiable_text,
 )
 from src.backend.database import DatabaseEngine
+from src.backend.ingestion import split_into_chunks
 from src.backend.models import (
+    AuditTrailEntry,
     AuthoritativeSource,
     ChunkRecord,
     DocumentDomain,
@@ -31,25 +32,25 @@ from src.backend.models import (
     FactCheckStatus,
     ProviderKeys,
 )
-from src.backend.ingestion import split_into_chunks
 
 MAX_EXTRACTION_CHARS: Optional[int] = None
 EXTRACTION_BATCH_CHARS = 10000
 MAX_CLAIMS_TO_VERIFY: Optional[int] = None
 
-EXTRACT_CLAIMS_PROMPT = """Extract EVERY distinct verifiable factual, numerical, historical, scientific, or causal claim from the document sections below. Do NOT summarize or skip claims.
+EXTRACT_CLAIMS_PROMPT = """Extract EVERY distinct verifiable factual, numerical, chronological, financial, policy, or causal claim from the sections below.
 
 For each claim, preserve ALL qualifiers accurately:
-- exact_text: short verbatim quote or sentence from the document
-- subject: main entity or topic
-- relationship: asserted predicate/action
-- time_period: exact year, century, or date scope (e.g., "20th century", "2022", "1427", "18th century") or null
-- value_and_unit: exact number/percentage/unit (e.g., "280 ppm", "92%", "45% of global electricity") or null
-- metric_and_denominator: exact metric & denominator (e.g., "labor hours per unit agricultural output", "percentage of total workforce in agriculture") or null
-- geographic_scope: e.g., "global", "northern England", "Europe" or null
-- population_or_group: e.g., "world population", "agricultural workers" or null
-- conditions: any qualifying conditions or null
-- search_query: concise 3-6 word authoritative search query to verify this claim externally
+- exact_text: verbatim sentence or concise clause from the document
+- subject: core entity or topic
+- relationship: predicate/direction of change
+- time_period: exact date, month/year, year, or century (e.g., "15 March 2025", "20th century", "2025", "2026") or null
+- value_and_unit: exact numeric value and unit (e.g., "80%", "15 percentage points", "?850 crore", "500,000 students") or null
+- metric_and_denominator: exact measurement and denominator (e.g., "public transport preference share", "operating expenses", "labor hours per unit output", "workforce share") or null
+- geographic_scope: e.g., "global", "national", "40 districts" or null
+- population_or_group: e.g., "urban residents", "students", "employees" or null
+- conditions: qualifying conditions or null
+- is_externally_verifiable: boolean (false if the claim is about an unnamed/fictional company, unnamed government department, or purely internal survey/report; true if it asserts a real-world scientific, historical, geographic, or general empirical claim like induced demand, CO2, or DNA)
+- search_query: concise 3-6 word topic query ONLY if is_externally_verifiable is true, else null
 
 Return ONLY valid JSON:
 {{
@@ -64,6 +65,7 @@ Return ONLY valid JSON:
       "geographic_scope": null,
       "population_or_group": null,
       "conditions": null,
+      "is_externally_verifiable": true,
       "search_query": "..."
     }}
   ]
@@ -74,14 +76,17 @@ SECTIONS:
 {sections_text}
 """
 
-CONTRADICTION_ANALYSIS_PROMPT = """Analyze ALL extracted claims below across the ENTIRE document (and OTHER UPLOADED DOCUMENTS) to find internal inconsistencies.
+CONTRADICTION_ANALYSIS_PROMPT = """Audit ALL extracted claims below across the ENTIRE document (and OTHER UPLOADED DOCUMENTS) for:
+1. INTERNAL_CONFLICT (Direct mathematical or logical contradiction on the same subject, metric, denominator, unit, scope, and overlapping time period)
+2. POTENTIAL_INCONSISTENCY (Policy tension, changing definitions/accounting basis like net vs operating profit, percentage points vs relative %, or chronological/phase ambiguity requiring clarification)
+3. MATH_OR_DATE_ERROR (Incorrect percentage math like 1,000 -> 850 reported as -20% instead of -15%; elapsed duration math errors like Jan 2022 -> Mar 2025 called "exactly 3 years" or "4 full years"; target deadline mismatch like 3 years vs 2-year target)
+4. LOGICAL_OR_STATISTICAL_GAP (Small/unrepresentative sample without methodology, ambiguous metric denominator, unsupported conclusion without comparative evidence, implementation gap without concrete measures, counter-evidence ignored)
 
-STRICT LOGICAL COMPATIBILITY RULES (DO NOT VIOLATE):
-1. Time Period Compatibility: Do NOT declare a confirmed contradiction between claims from non-overlapping time periods!
-   Example: "World population remained below 3 billion throughout the 20th century" (1901-2000) and "World population reached 8 billion in 2022" (21st century) do NOT contradict each other internally (even if the 20th-century claim is externally false!).
-2. Metric & Denominator Compatibility: Do NOT declare a confirmed contradiction between different statistical metrics or denominators!
-   Example: "Agricultural labor requirements fell by 92%" (labor per unit of output) vs "Agricultural employment share rose from 68% to 81%" (share of workforce) are DIFFERENT metrics?do NOT mark as a confirmed INTERNAL_CONFLICT. If unclear or counterintuitive, use "POTENTIAL_INCONSISTENCY" or omit.
-3. Confirmed "INTERNAL_CONFLICT" requires: same subject, overlapping time period, compatible geographic/population scope, comparable metric & denominator, and true logical/mathematical impossibility (e.g., CO2 constant at 280 ppm vs rose to 417 ppm; Wind >70% + Nuclear 45% in 1930 global electricity >100%; "no major armed conflict after 1815" vs World Wars).
+STRICT COMPATIBILITY RULES (PREVENT FALSE POSITIVES):
+- NEVER compare unrelated metrics (e.g., revenue growth vs customer count, preference % vs usage growth %, expense categories vs future workforce plan, district count vs student count, calendar day numbers vs counts).
+- NEVER flag cumulative totals over time (e.g., 500,000 students by Dec 2024 vs 650,000 by Mar 2025; 10 -> 25 -> 40 districts) as contradictions.
+- NEVER flag 20th-century vs 2022 claims as internal contradictions.
+- For percentage-point vs relative-% differences (e.g., 70% to 85% described as 15% vs 21.4%), classify as POTENTIAL_INCONSISTENCY (terminological ambiguity), NOT INTERNAL_CONFLICT.
 
 Return ONLY valid JSON:
 {{
@@ -89,11 +94,13 @@ Return ONLY valid JSON:
     {{
       "claim_a_id": "C1",
       "claim_b_id": "C2",
-      "status": "INTERNAL_CONFLICT | POTENTIAL_INCONSISTENCY",
-      "claim": "Concise conflict summary",
+      "status": "INTERNAL_CONFLICT | POTENTIAL_INCONSISTENCY | MATH_OR_DATE_ERROR | LOGICAL_OR_STATISTICAL_GAP",
+      "claim": "Concise finding title",
       "quote": "Quote A | Quote B",
-      "explanation": "Explicitly justify why subjects, time periods, metrics, and scopes match (or why it is only a potential inconsistency).",
-      "confidence": "HIGH | MEDIUM | LOW"
+      "comparison_basis": "Subject, metric, unit, period, and scope compared",
+      "explanation": "Clear reasoning explaining why this finding is valid.",
+      "confidence": "HIGH | MEDIUM | LOW",
+      "recommended_correction": "Specific clarification or correction needed"
     }}
   ]
 }}
@@ -105,28 +112,27 @@ OTHER UPLOADED DOCUMENTS:
 {other_docs}
 """
 
-VERIFY_CLAIMS_PROMPT = """Verify each extracted claim below against established facts and the AUTHORITATIVE SOURCES provided.
+VERIFY_CLAIMS_PROMPT = """Verify each extracted claim below against established facts and the RELEVANT AUTHORITATIVE SOURCES provided.
 
 STRICT RULES:
-1. Prioritize [TIER_1_INSTITUTIONAL] peer-reviewed/official sources over [TIER_2_REFERENCE] (Wikipedia) and [TIER_3_INDEX].
-2. Distinguish clearly between:
-   - "FACTUALLY_INCONSISTENT": Demonstrably false against established domain knowledge or authoritative sources (including false historical dates, impossible efficiencies, reversed founding dates, false physical constants).
-   - "SUPPORTED": Corroborated by authoritative sources or well-established domain consensus.
-   - "UNVERIFIED": Insufficient evidence in retrieved sources and uncertain domain verification?NEVER mark uncertain claims as false!
-3. Do NOT fabricate URLs. Only use a source_url that appears verbatim in AUTHORITATIVE SOURCES below (otherwise null).
-4. Evaluate EVERY claim ID listed in CLAIMS TO VERIFY.
+1. If a claim has is_externally_verifiable=false (e.g., internal figures of an unnamed company/department), set status="NOT_EXTERNALLY_VERIFIABLE" and explain that internal/fictional records cannot be checked externally without primary filings.
+2. Only cite a source_url from AUTHORITATIVE SOURCES below if that source ACTUALLY discusses and provides evidence for that specific claim. Never attach unrelated articles as evidence!
+3. Use "UNVERIFIED" whenever retrieved sources are insufficient and domain consensus does not establish truth/falsity.
+4. Use "FACTUALLY_INCONSISTENT" only when well-established scientific/historical facts or relevant authoritative sources clearly refute the claim.
 
 Return ONLY valid JSON:
 {{
-  "summary": "Brief factual accuracy assessment for this batch.",
+  "summary": "Brief assessment of factual verification and analytical findings.",
   "results": [
     {{
       "claim_id": "C1",
-      "status": "SUPPORTED | FACTUALLY_INCONSISTENT | UNVERIFIED",
+      "status": "SUPPORTED | FACTUALLY_INCONSISTENT | UNVERIFIED | NOT_EXTERNALLY_VERIFIABLE",
       "confidence": "HIGH | MEDIUM | LOW",
-      "explanation": "Specific factual explanation referencing dates, numbers, or sources.",
-      "evidence_summary": "Key evidence from source or domain consensus.",
-      "source_url": "URL from AUTHORITATIVE SOURCES or null",
+      "evidence_strength": "Strong | Moderate | Weak | None | Contradictory",
+      "explanation": "Specific factual reasoning.",
+      "evidence_summary": "Relevant evidence or why evidence is absent/not applicable.",
+      "recommended_correction": "Optional suggested correction or null",
+      "source_url": "Relevant URL from AUTHORITATIVE SOURCES or null",
       "source_name": "Underlying publication/institution name or null"
     }}
   ]
@@ -148,10 +154,26 @@ _STOPWORDS = {
     "very", "were", "what", "when", "where", "which", "while", "with", "would",
 }
 
+_MONTHS = {
+    "january": 1, "jan": 1, "february": 2, "feb": 2, "march": 3, "mar": 3,
+    "april": 4, "apr": 4, "may": 5, "june": 6, "jun": 6, "july": 7, "jul": 7,
+    "august": 8, "aug": 8, "september": 9, "sep": 9, "sept": 9,
+    "october": 10, "oct": 10, "november": 11, "nov": 11, "december": 12, "dec": 12,
+}
+
+
+@dataclass
+class TypedQuantity:
+    value: float
+    raw: str
+    unit_family: str  # PERCENT | CURRENCY | DURATION_YEARS | PPM | COUNT_PEOPLE | COUNT_GEO | GENERIC
+    metric_tag: str
+    direction: str  # UP | DOWN | STATE
+
 
 def _parse_json_payload(raw_text: str) -> Dict[str, Any]:
     cleaned = raw_text.strip()
-    fence_match = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", cleaned, flags=re.DOTALL)
+    fence_match = re.search(r"```(?:json)?\s*(\{.*\})\s*```", cleaned, flags=re.DOTALL)
     if fence_match:
         cleaned = fence_match.group(1)
     else:
@@ -159,14 +181,40 @@ def _parse_json_payload(raw_text: str) -> Dict[str, Any]:
         brace_end = cleaned.rfind("}")
         if brace_start != -1 and brace_end > brace_start:
             cleaned = cleaned[brace_start : brace_end + 1]
+    # Remove trailing commas before } or ] that LLMs sometimes emit
+    cleaned = re.sub(r",\s*([}\]])", r"\1", cleaned)
     return json.loads(cleaned)
 
 
+def _strip_calendar_dates(text: str) -> str:
+    """Removes calendar dates (e.g. '15 March 2025', 'January 1, 2022', 'March 2025') before quantity extraction."""
+    month_pat = r"(?:January|February|March|April|May|June|July|August|September|October|November|December|Jan|Feb|Mar|Apr|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)"
+    out = re.sub(rf"\b\d{{1,2}}\s+{month_pat}(?:\s+\d{{4}})?\b", " <DATE> ", text, flags=re.I)
+    out = re.sub(rf"\b{month_pat}\s+\d{{1,2}}(?:,\s*\d{{4}}|\s+\d{{4}})?\b", " <DATE> ", out, flags=re.I)
+    out = re.sub(rf"\b{month_pat}\s+\d{{4}}\b", " <DATE> ", out, flags=re.I)
+    out = re.sub(r"\b(?:1[0-9]|20)\d{2}\b", " <YEAR> ", out)
+    return out
+
+
+def _extract_calendar_dates(text: str) -> List[Tuple[dt.date, str]]:
+    month_pat = r"(January|February|March|April|May|June|July|August|September|October|November|December|Jan|Feb|Mar|Apr|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)"
+    found: List[Tuple[dt.date, str]] = []
+    for m in re.finditer(rf"\b(\d{{1,2}})\s+{month_pat}\s+((?:1[0-9]|20)\d{{2}})\b", text, flags=re.I):
+        day, mon, yr = int(m.group(1)), _MONTHS[m.group(2).lower()], int(m.group(3))
+        try:
+            found.append((dt.date(yr, mon, day), m.group(0)))
+        except ValueError:
+            pass
+    for m in re.finditer(rf"\b{month_pat}\s+(\d{{1,2}}),?\s+((?:1[0-9]|20)\d{{2}})\b", text, flags=re.I):
+        mon, day, yr = _MONTHS[m.group(1).lower()], int(m.group(2)), int(m.group(3))
+        try:
+            found.append((dt.date(yr, mon, day), m.group(0)))
+        except ValueError:
+            pass
+    return found
+
+
 def parse_time_range(text: Optional[str]) -> Optional[Tuple[int, int]]:
-    """
-    Parses years, year spans, and ordinal centuries (e.g. '20th century' -> (1901, 2000))
-    into inclusive (start_year, end_year) bounds for compatibility gating.
-    """
     if not text:
         return None
     s = text.lower()
@@ -196,7 +244,7 @@ def time_periods_overlap(period_a: Optional[str], period_b: Optional[str]) -> bo
     ra = parse_time_range(period_a)
     rb = parse_time_range(period_b)
     if ra is None or rb is None:
-        return True  # Unknown period -> cannot exclude overlap solely by date
+        return True
     return not (ra[1] < rb[0] or rb[1] < ra[0])
 
 
@@ -205,9 +253,8 @@ def metrics_are_incompatible(metric_a: Optional[str], metric_b: Optional[str]) -
         return False
     ma = metric_a.lower()
     mb = metric_b.lower()
-    # Detect distinct ratio/denominator families (e.g., labor per unit output vs share of total workforce)
     per_unit_markers = ("per unit", "requirement", "productivity", "intensity", "efficiency")
-    share_markers = ("share", "employment", "workforce", "portion", "percentage of total")
+    share_markers = ("share", "employment", "workforce", "portion", "percentage of total", "preference", "usage")
     a_unit = any(k in ma for k in per_unit_markers)
     b_unit = any(k in mb for k in per_unit_markers)
     a_share = any(k in ma for k in share_markers)
@@ -215,6 +262,118 @@ def metrics_are_incompatible(metric_a: Optional[str], metric_b: Optional[str]) -
     if (a_unit and b_share) or (b_unit and a_share):
         return True
     return False
+
+
+def _infer_metric_tag(window_lower: str) -> str:
+    tag_rules = [
+        ("preference", ("prefer", "preference")),
+        ("usage_growth", ("usage", "ridership", "journeys")),
+        ("revenue", ("revenue", "sales", "turnover")),
+        ("budget", ("budget", "funding", "allocation")),
+        ("operating_expenses", ("operating expense", "operating expenditure", "total expense")),
+        ("employee_expenses", ("employee expense", "employee-related expense", "employee expenditure", "payroll")),
+        ("marketing_expenses", ("marketing expense", "marketing expenditure")),
+        ("admin_expenses", ("administrative expense", "admin expense")),
+        ("retention", ("retention",)),
+        ("customer_base", ("customer base", "customers", "subscribers", "users")),
+        ("customer_acquisition", ("customer acquisition",)),
+        ("workforce", ("workforce", "headcount", "staff")),
+        ("coverage", ("coverage",)),
+        ("districts", ("district",)),
+        ("students", ("student", "beneficiar")),
+        ("co2", ("co2", "carbon dioxide")),
+        ("population", ("population",)),
+        ("wind_electricity", ("wind",)),
+        ("nuclear_electricity", ("nuclear",)),
+        ("solar_electricity", ("solar",)),
+        ("sample_size", ("survey", "respondents", "individuals sampled", "conducted among")),
+    ]
+    for tag, markers in tag_rules:
+        if any(m in window_lower for m in markers):
+            return tag
+    return "general"
+
+
+def _infer_direction(window_lower: str) -> str:
+    if any(w in window_lower for w in ("increase", "increased", "grew", "growth", "rose", "rise", "expand", "improved", "up ")):
+        return "UP"
+    if any(w in window_lower for w in ("decrease", "decreased", "decline", "declined", "fell", "fall", "drop", "dropped", "reduce", "reduced", "down ")):
+        return "DOWN"
+    return "STATE"
+
+
+def _extract_typed_quantities(sentence: str) -> List[TypedQuantity]:
+    """Extracts numbers ONLY with strict unit_family and local metric_tag (dates stripped)."""
+    stripped = _strip_calendar_dates(sentence)
+    quantities: List[TypedQuantity] = []
+
+    word_to_num = {"one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7, "eight": 8, "nine": 9, "ten": 10}
+    # Match numeric expressions with optional currency prefix and trailing unit words
+    pat = re.compile(
+        r"(?:(\$|\u20ac|\u00a3|\u20b9)\s*)?(?<![A-Za-z])(\d[\d,]*(?:\.\d+)?)\s*"
+        r"(%|percent|percentage\s+points?|ppm|crore|lakh|billion|million|thousand|"
+        r"years?|months?|districts?|students?|beneficiaries|customers?|users?|respondents?|individuals?)?",
+        flags=re.I,
+    )
+    for m in pat.finditer(stripped):
+        cur_sym = m.group(1) or ""
+        num_str = m.group(2).replace(",", "")
+        unit_word = (m.group(3) or "").lower().strip()
+        try:
+            val = float(num_str)
+        except ValueError:
+            continue
+
+        start_w = max(0, m.start() - 45)
+        end_w = min(len(stripped), m.end() + 45)
+        ctx = stripped[start_w:end_w].lower()
+
+        if cur_sym or unit_word in ("crore", "lakh"):
+            unit_family = "CURRENCY"
+        elif "%" in unit_word or "percent" in unit_word:
+            unit_family = "PERCENT"
+        elif unit_word == "ppm":
+            unit_family = "PPM"
+        elif unit_word.startswith(("year", "month")):
+            unit_family = "DURATION_YEARS"
+        elif unit_word.startswith("district"):
+            unit_family = "COUNT_GEO"
+        elif unit_word.startswith(("student", "beneficiar", "customer", "user", "respondent", "individual")) or any(
+            w in ctx for w in ("students", "customers", "respondents", "individuals", "beneficiaries")
+        ):
+            unit_family = "COUNT_PEOPLE"
+        elif unit_word in ("billion", "million", "thousand"):
+            unit_family = "COUNT_PEOPLE" if "population" in ctx else "COUNT_SCALED"
+        else:
+            unit_family = "GENERIC"
+
+        metric_tag = _infer_metric_tag(ctx)
+        direction = _infer_direction(ctx)
+        quantities.append(
+            TypedQuantity(
+                value=val,
+                raw=m.group(0).strip(),
+                unit_family=unit_family,
+                metric_tag=metric_tag,
+                direction=direction,
+            )
+        )
+
+    # Also capture spelled-out durations like "three years", "four full years", "two years"
+    for m in re.finditer(r"\b(one|two|three|four|five|six|seven|eight|nine|ten)\s+(?:full\s+)?years?\b", stripped, flags=re.I):
+        val = float(word_to_num[m.group(1).lower()])
+        ctx = stripped[max(0, m.start() - 40) : min(len(stripped), m.end() + 40)].lower()
+        quantities.append(
+            TypedQuantity(
+                value=val,
+                raw=m.group(0),
+                unit_family="DURATION_YEARS",
+                metric_tag=_infer_metric_tag(ctx),
+                direction="STATE",
+            )
+        )
+
+    return quantities
 
 
 def _extract_sentences(text: str) -> List[str]:
@@ -227,66 +386,365 @@ def _content_tokens(sentence: str) -> set[str]:
     return {w for w in words if w not in _STOPWORDS}
 
 
-def _extract_non_year_numbers(sentence: str) -> List[str]:
-    matches = re.findall(r"(?:\$|\u20ac|\u00a3)?\b\d[\d,]*(?:\.\d+)?%?\b", sentence)
-    nums: List[str] = []
-    for m in matches:
-        raw_num = m.lstrip("$\u20ac\u00a3").rstrip("%").replace(",", "")
-        if re.fullmatch(r"(?:1[0-9]|20)\d{2}", raw_num):
+def _check_date_duration_errors(sentences: Sequence[str]) -> List[FactCheckClaimItem]:
+    """Detects date-arithmetic inconsistencies between launch/report dates and stated elapsed years."""
+    findings: List[FactCheckClaimItem] = []
+    launch_date: Optional[Tuple[dt.date, str]] = None
+    report_date: Optional[Tuple[dt.date, str]] = None
+
+    for s in sentences:
+        sl = s.lower()
+        dates = _extract_calendar_dates(s)
+        if not dates:
             continue
-        if m not in nums:
-            nums.append(m)
-    return nums
+        if any(k in sl for k in ("launched on", "started on", "began on")):
+            launch_date = dates[0]
+        if any(k in sl for k in ("published on", "report date", "published in")) or (
+            "published" in sl and len(dates) >= 1
+        ):
+            report_date = dates[0]
+
+    if not launch_date or not report_date or report_date[0] <= launch_date[0]:
+        return findings
+
+    actual_days = (report_date[0] - launch_date[0]).days
+    actual_years = actual_days / 365.25
+
+    for s in sentences:
+        sl = s.lower()
+        word_to_num = {"one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6}
+        m = re.search(
+            r"\b(exactly|completed)\s+(one|two|three|four|five|six|\d+)\s+(?:full\s+)?years?\b",
+            sl,
+        )
+        if not m:
+            continue
+        mode_word = m.group(1)
+        raw_num = m.group(2)
+        stated_years = float(word_to_num.get(raw_num, raw_num))
+
+        if mode_word == "exactly" and abs(actual_years - stated_years) > 0.08:
+            findings.append(
+                FactCheckClaimItem(
+                    claim=f"Date-calculation error: '{m.group(0)}' conflicts with {launch_date[1]} to {report_date[1]}",
+                    quote=s[:240],
+                    status=FactCheckStatus.MATH_OR_DATE_ERROR,
+                    explanation=(
+                        f"Between {launch_date[1]} and {report_date[1]}, actual elapsed time is ~{actual_years:.2f} years "
+                        f"({actual_days} days), not exactly {stated_years:g} years."
+                    ),
+                    confidence="HIGH",
+                    recommended_correction=f"State the actual elapsed duration (~{int(actual_years)} years and {int((actual_years % 1)*12)} months).",
+                )
+            )
+        elif mode_word == "completed" and actual_years + 0.01 < stated_years:
+            findings.append(
+                FactCheckClaimItem(
+                    claim=f"Date-calculation error: '{m.group(0)}' had not elapsed by {report_date[1]}",
+                    quote=s[:240],
+                    status=FactCheckStatus.MATH_OR_DATE_ERROR,
+                    explanation=(
+                        f"From {launch_date[1]} to {report_date[1]} is ~{actual_years:.2f} years, so {stated_years:g} full years had not elapsed."
+                    ),
+                    confidence="HIGH",
+                    recommended_correction=f"Correct elapsed duration to {int(actual_years)} completed years.",
+                )
+            )
+    return findings
+
+
+def _check_percentage_and_math(sentences: Sequence[str]) -> List[FactCheckClaimItem]:
+    """Verifies arithmetic consistency on 'from A to B' / 'B vs previous A' percentage changes and pp vs %."""
+    findings: List[FactCheckClaimItem] = []
+    for idx, s in enumerate(sentences):
+        sl = s.lower()
+        # 1. Currency or count change with stated percentage: "850 crore ... 20% decline compared with 1,000 crore"
+        m_rev = re.search(
+            r"(?:\$|\u20ac|\u00a3|\u20b9)?\s*(\d[\d,]*(?:\.\d+)?)\s*(?:crore|lakh|million|billion)?.*?"
+            r"(\d+(?:\.\d+)?)\s*%\s*(decline|decrease|drop|increase|growth|rise).*?"
+            r"(?:previous|from|compared\s+with).*?(?:\$|\u20ac|\u00a3|\u20b9)?\s*(\d[\d,]*(?:\.\d+)?)",
+            sl,
+        )
+        if m_rev:
+            curr = float(m_rev.group(1).replace(",", ""))
+            stated_pct = float(m_rev.group(2))
+            dir_word = m_rev.group(3)
+            prev = float(m_rev.group(4).replace(",", ""))
+            if prev > 0 and curr != prev:
+                actual_pct = abs((curr - prev) / prev * 100.0)
+                if abs(actual_pct - stated_pct) > 1.5:
+                    findings.append(
+                        FactCheckClaimItem(
+                            claim=f"Arithmetic mismatch: {prev:g} to {curr:g} is {actual_pct:.1f}%, not {stated_pct:g}% {dir_word}",
+                            quote=s[:240],
+                            status=FactCheckStatus.MATH_OR_DATE_ERROR,
+                            explanation=(
+                                f"Computing the percentage change from {prev:g} to {curr:g} gives {actual_pct:.1f}%, "
+                                f"which contradicts the stated {stated_pct:g}% {dir_word}."
+                            ),
+                            confidence="HIGH",
+                            recommended_correction=f"Correct the percentage figure to {actual_pct:.1f}% or verify the underlying base figure.",
+                        )
+                    )
+
+        # 2. Percentage-point vs relative percentage ambiguity ("from 70% to 85%" + "15%" + "21.4%")
+        m_pp = re.search(r"from\s+(\d+(?:\.\d+)?)\s*%\s+to\s+(\d+(?:\.\d+)?)\s*%", sl)
+        if m_pp:
+            a, b = float(m_pp.group(1)), float(m_pp.group(2))
+            if a > 0 and b > a:
+                pp_diff = round(b - a, 2)
+                rel_pct = round((b - a) / a * 100.0, 1)
+                context_window = " ".join(sentences[idx : min(len(sentences), idx + 4)]).lower()
+                has_pp = re.search(rf"\b{pp_diff:g}\s*%\b", context_window)
+                has_rel = re.search(rf"\b{rel_pct:.1f}\s*%\b", context_window)
+                if has_pp and has_rel:
+                    findings.append(
+                        FactCheckClaimItem(
+                            claim=f"Statistical terminology ambiguity: {pp_diff:g}% (percentage points) vs {rel_pct:.1f}% (relative increase)",
+                            quote=" ".join(sentences[idx : min(len(sentences), idx + 3)])[:250],
+                            status=FactCheckStatus.POTENTIAL_INCONSISTENCY,
+                            explanation=(
+                                f"Moving from {a:g}% to {b:g}% is both a {pp_diff:g} percentage-point gain and a {rel_pct:.1f}% relative increase. "
+                                "Using '%' for both without stating 'percentage points' creates ambiguity, though both calculations are mathematically valid."
+                            ),
+                            confidence="HIGH",
+                            recommended_correction=f"Clarify '{pp_diff:g} percentage points' vs '{rel_pct:.1f}% relative increase'.",
+                        )
+                    )
+    return findings
+
+
+def _check_coverage_and_targets(sentences: Sequence[str]) -> List[FactCheckClaimItem]:
+    """Detects 100% coverage vs unimplemented exceptions, and target deadline vs achievement conflicts."""
+    findings: List[FactCheckClaimItem] = []
+
+    # 1. 100% coverage vs N unimplemented exceptions
+    for i, s1 in enumerate(sentences):
+        s1l = s1.lower()
+        if re.search(r"\b100\s*%\s+(?:[a-z]+\s+){0,2}(?:coverage|completion|implemented)\b", s1l):
+            tok1 = _content_tokens(s1)
+            for j, s2 in enumerate(sentences):
+                if i == j:
+                    continue
+                s2l = s2.lower()
+                if any(neg in s2l for neg in ("had not yet implemented", "not implemented", "failed to implement", "remain uncovered", "excluded")):
+                    if len(tok1 & _content_tokens(s2)) >= 1 and time_periods_overlap(s1, s2):
+                        findings.append(
+                            FactCheckClaimItem(
+                                claim="Direct contradiction: 100% coverage claimed despite unimplemented units",
+                                quote=f"{s1} | {s2}"[:250],
+                                status=FactCheckStatus.INTERNAL_CONFLICT,
+                                explanation=(
+                                    "One statement claims 100% coverage while another acknowledges specific units had not yet implemented the program."
+                                ),
+                                confidence="HIGH",
+                                recommended_correction="Reconcile the coverage percentage or state the exact exception scope.",
+                            )
+                        )
+                        break
+
+    # 2. Target deadline mismatch ("within N years" achieved vs "original target ... within M years")
+    word_to_num = {"one": 1, "two": 2, "three": 3, "four": 4, "five": 5}
+    for i, s1 in enumerate(sentences):
+        s1l = s1.lower()
+        if "achieved" in s1l and "within" in s1l:
+            m1 = re.search(r"within\s+(one|two|three|four|five|\d+)\s+years?", s1l)
+            if not m1:
+                continue
+            achieved_yrs = float(word_to_num.get(m1.group(1), m1.group(1)))
+            for j, s2 in enumerate(sentences):
+                if i == j:
+                    continue
+                s2l = s2.lower()
+                if any(k in s2l for k in ("original target", "originally supposed", "original objective", "initial target")):
+                    m2 = re.search(r"within\s+(one|two|three|four|five|\d+)\s+years?", s2l)
+                    if m2:
+                        target_yrs = float(word_to_num.get(m2.group(1), m2.group(1)))
+                        if achieved_yrs > target_yrs:
+                            findings.append(
+                                FactCheckClaimItem(
+                                    claim=f"Target-vs-achievement conflict: claimed success in {achieved_yrs:g} years vs original {target_yrs:g}-year deadline",
+                                    quote=f"{s1} | {s2}"[:250],
+                                    status=FactCheckStatus.INTERNAL_CONFLICT,
+                                    explanation=(
+                                        f"Completing the objective in {achieved_yrs:g} years does not satisfy an original {target_yrs:g}-year target."
+                                    ),
+                                    confidence="HIGH",
+                                    recommended_correction="Acknowledge the deadline delay rather than claiming full adherence to the original target.",
+                                )
+                            )
+    return findings
+
+
+def _detect_logical_and_statistical_gaps(sentences: Sequence[str]) -> List[FactCheckClaimItem]:
+    """Detects general evidential, statistical, policy, and causal reasoning gaps."""
+    gaps: List[FactCheckClaimItem] = []
+    for s in sentences:
+        sl = s.lower()
+        if re.search(r"\bonly\s+\d+\s+(?:individuals|respondents|people|participants)\b", sl) or (
+            "no information" in sl and any(k in sl for k in ("sampling", "methodology", "demographic"))
+        ):
+            gaps.append(
+                FactCheckClaimItem(
+                    claim="Insufficient statistical methodology / sample reliability",
+                    quote=s[:240],
+                    status=FactCheckStatus.LOGICAL_OR_STATISTICAL_GAP,
+                    explanation="Survey results lack sampling methodology, demographic distribution, or representative scale details.",
+                    confidence="HIGH",
+                    recommended_correction="Provide sampling method, margin of error, and demographic breakdown.",
+                )
+            )
+        elif any(k in sl for k in ("has not clarified whether", "did not clarify whether", "does not explain whether")):
+            gaps.append(
+                FactCheckClaimItem(
+                    claim="Ambiguous metric or accounting definition",
+                    quote=s[:240],
+                    status=FactCheckStatus.LOGICAL_OR_STATISTICAL_GAP,
+                    explanation="Key terms or denominators are undefined, preventing reliable quantitative interpretation.",
+                    confidence="HIGH",
+                    recommended_correction="Explicitly specify the exact measurement unit, numerator, and denominator.",
+                )
+            )
+        elif any(k in sl for k in ("no comparative data", "no independent research", "no complete breakdown")) or (
+            "despite these uncertainties" in sl and "concluded" in sl
+        ):
+            gaps.append(
+                FactCheckClaimItem(
+                    claim="Unsupported conclusion without comparative evidence or complete breakdown",
+                    quote=s[:240],
+                    status=FactCheckStatus.LOGICAL_OR_STATISTICAL_GAP,
+                    explanation="A strong success/causal conclusion is asserted while acknowledging missing comparative data or breakdown.",
+                    confidence="HIGH",
+                    recommended_correction="Supply comparative baselines or full category breakdowns before asserting causality or success.",
+                )
+            )
+        elif "has not announced any concrete measures" in sl or (
+            "nevertheless expects" in sl and "without" in " ".join(sentences)
+        ):
+            gaps.append(
+                FactCheckClaimItem(
+                    claim="Policy implementation gap",
+                    quote=s[:240],
+                    status=FactCheckStatus.LOGICAL_OR_STATISTICAL_GAP,
+                    explanation="Policy goals rely on behavioral shifts without specifying concrete operational, financial, or infrastructure measures.",
+                    confidence="MEDIUM",
+                    recommended_correction="Specify concrete implementation mechanisms and measurable milestones.",
+                )
+            )
+        elif "for the first time in" in sl:
+            gaps.append(
+                FactCheckClaimItem(
+                    claim="Potential accounting-basis conflict on 'first-time' milestone",
+                    quote=s[:240],
+                    status=FactCheckStatus.POTENTIAL_INCONSISTENCY,
+                    explanation="Claiming a milestone 'for the first time' requires verifying whether earlier records used the same metric (e.g., operating vs net profit).",
+                    confidence="MEDIUM",
+                    recommended_correction="Clarify the exact accounting/measurement definition.",
+                )
+            )
+    return gaps
 
 
 def detect_local_internal_conflicts(doc_text: str) -> List[FactCheckClaimItem]:
-    """Deterministic fallback scanner with time-range & metric compatibility checks."""
+    """
+    Deterministic conflict & analytical scanner using STRICT unit-family,
+    metric-family, and time-overlap compatibility gates (zero naked number comparisons).
+    """
     sentences = _extract_sentences(doc_text)
-    conflicts: List[FactCheckClaimItem] = []
-    seen_pairs = set()
+    findings: List[FactCheckClaimItem] = []
+    seen_claims = set()
 
-    for i in range(len(sentences)):
-        s1 = sentences[i]
-        tok1 = _content_tokens(s1)
-        nums1 = _extract_non_year_numbers(s1)
-        if not nums1 or len(tok1) < 2:
+    def _add(item: FactCheckClaimItem) -> None:
+        key = item.claim.lower().strip()
+        if key not in seen_claims:
+            seen_claims.add(key)
+            findings.append(item)
+
+    # Run general math, date-duration, and coverage rules
+    for item in _check_date_duration_errors(sentences):
+        _add(item)
+    for item in _check_percentage_and_math(sentences):
+        _add(item)
+    for item in _check_coverage_and_targets(sentences):
+        _add(item)
+
+    # Compare typed quantities ONLY within identical unit_family, identical metric_tag, and overlapping time
+    sent_quants = [(s, _extract_typed_quantities(s)) for s in sentences]
+    for i in range(len(sent_quants)):
+        s1, q1_list = sent_quants[i]
+        if not q1_list:
             continue
-
-        for j in range(i + 1, len(sentences)):
-            s2 = sentences[j]
-            tok2 = _content_tokens(s2)
-            nums2 = _extract_non_year_numbers(s2)
-            if not nums2:
+        for j in range(i + 1, len(sent_quants)):
+            s2, q2_list = sent_quants[j]
+            if not q2_list:
                 continue
-
-            overlap = tok1 & tok2
-            if len(overlap) < 2:
-                continue
-
             if not time_periods_overlap(s1, s2):
                 continue
 
-            if metrics_are_incompatible(s1, s2):
-                continue
+            # Check each pair of quantities with matching unit_family and matching specific metric_tag
+            for q1 in q1_list:
+                for q2 in q2_list:
+                    if q1.unit_family != q2.unit_family:
+                        continue
+                    if q1.metric_tag == "general" or q2.metric_tag == "general":
+                        continue
+                    if q1.metric_tag != q2.metric_tag:
+                        continue
+                    if q1.value == q2.value and q1.direction == q2.direction:
+                        continue
 
-            if set(nums1) != set(nums2):
-                pair_key = (s1[:80], s2[:80])
-                if pair_key in seen_pairs:
-                    continue
-                seen_pairs.add(pair_key)
-                conflicts.append(
-                    FactCheckClaimItem(
-                        claim=f"Conflicting figures ({', '.join(nums1)} vs {', '.join(nums2)}) for shared topic ({', '.join(sorted(overlap)[:3])})",
-                        quote=f"{s1} | {s2}"[:260],
-                        status=FactCheckStatus.INTERNAL_CONFLICT,
-                        explanation=(
-                            f"Local consistency check found differing values ({', '.join(nums1)} vs {', '.join(nums2)}) "
-                            f"within overlapping time and topic scope."
-                        ),
-                        confidence="MEDIUM",
-                    )
-                )
-    return conflicts
+                    # Same subject/metric, same unit, overlapping time, incompatible direction/value
+                    if (
+                        (q1.direction == "UP" and q2.direction == "DOWN")
+                        or (q1.direction == "DOWN" and q2.direction == "UP")
+                        or (q1.direction == "STATE" and q2.direction in ("UP", "DOWN") and q1.metric_tag == "co2")
+                        or (q1.value != q2.value and q1.direction == q2.direction and q1.metric_tag in ("revenue", "co2", "budget") and len(_content_tokens(s1) & _content_tokens(s2)) >= 2)
+                    ):
+                        _add(
+                            FactCheckClaimItem(
+                                claim=f"Conflicting {q1.metric_tag.replace('_', ' ')} figures ({q1.raw} vs {q2.raw})",
+                                quote=f"{s1} | {s2}"[:250],
+                                status=FactCheckStatus.INTERNAL_CONFLICT,
+                                explanation=(
+                                    f"Both statements measure {q1.metric_tag.replace('_', ' ')} ({q1.unit_family}) "
+                                    f"over an overlapping scope/time period with incompatible values or directions ({q1.raw} vs {q2.raw})."
+                                ),
+                                confidence="HIGH",
+                                recommended_correction="Reconcile the conflicting measurements or clarify whether different scopes/metrics apply.",
+                            )
+                        )
+
+    # Check impossible combined electricity/share totals (>100%)
+    for i, (s1, q1_list) in enumerate(sent_quants):
+        for q1 in q1_list:
+            if q1.unit_family == "PERCENT" and q1.metric_tag in ("wind_electricity", "solar_electricity", "nuclear_electricity"):
+                for j in range(i + 1, len(sent_quants)):
+                    s2, q2_list = sent_quants[j]
+                    if not time_periods_overlap(s1, s2):
+                        continue
+                    for q2 in q2_list:
+                        if (
+                            q2.unit_family == "PERCENT"
+                            and q2.metric_tag in ("wind_electricity", "solar_electricity", "nuclear_electricity")
+                            and q2.metric_tag != q1.metric_tag
+                            and (q1.value + q2.value) > 100.0
+                        ):
+                            _add(
+                                FactCheckClaimItem(
+                                    claim=f"Impossible combined share ({q1.raw} + {q2.raw} > 100%)",
+                                    quote=f"{s1} | {s2}"[:250],
+                                    status=FactCheckStatus.INTERNAL_CONFLICT,
+                                    explanation=f"Combined shares ({q1.value:g}% + {q2.value:g}% = {q1.value + q2.value:g}%) exceed 100% within the same period.",
+                                    confidence="HIGH",
+                                    recommended_correction="Verify the shares or base totals so components do not exceed 100%.",
+                                )
+                            )
+
+    # Add logical & statistical weakness findings
+    for gap in _detect_logical_and_statistical_gaps(sentences):
+        _add(gap)
+
+    return findings
 
 
 def _fallback_extract_claims(chunks: Sequence[ChunkRecord]) -> List[ExtractedClaim]:
@@ -297,7 +755,7 @@ def _fallback_extract_claims(chunks: Sequence[ChunkRecord]) -> List[ExtractedCla
             if len(sent) < 20:
                 continue
             tr = parse_time_range(sent)
-            nums = _extract_non_year_numbers(sent)
+            quants = _extract_typed_quantities(sent)
             claims.append(
                 ExtractedClaim(
                     claim_id=f"C{idx}",
@@ -305,7 +763,8 @@ def _fallback_extract_claims(chunks: Sequence[ChunkRecord]) -> List[ExtractedCla
                     subject=ch.section_heading or "Document Statement",
                     relationship="asserts",
                     time_period=f"{tr[0]}-{tr[1]}" if tr else None,
-                    value_and_unit=", ".join(nums) if nums else None,
+                    value_and_unit=", ".join(q.raw for q in quants) if quants else None,
+                    is_externally_verifiable=is_externally_verifiable_text(sent),
                     section_heading=ch.section_heading,
                     page_number=ch.page_number,
                     paragraph_index=ch.paragraph_index,
@@ -313,6 +772,52 @@ def _fallback_extract_claims(chunks: Sequence[ChunkRecord]) -> List[ExtractedCla
             )
             idx += 1
     return claims
+
+
+def _build_audit_trail(
+    internal_items: Sequence[FactCheckClaimItem],
+    factual_items: Sequence[FactCheckClaimItem],
+) -> List[AuditTrailEntry]:
+    trail: List[AuditTrailEntry] = []
+    c_idx = 1
+    for item in internal_items:
+        fid = item.finding_id or f"INT-{c_idx:03d}"
+        item.finding_id = fid
+        parts = item.quote.split(" | ", 1) if " | " in item.quote else [item.quote, None]
+        trail.append(
+            AuditTrailEntry(
+                finding_id=fid,
+                claim_a=parts[0] or item.claim,
+                claim_b=parts[1] if len(parts) > 1 else None,
+                comparison_basis=item.evidence_summary or "Document-wide semantic, unit, and temporal check",
+                classification=item.status.value,
+                confidence=item.confidence or "MEDIUM",
+                reason=item.explanation,
+                recommended_correction=item.recommended_correction,
+            )
+        )
+        c_idx += 1
+
+    f_idx = 1
+    for item in factual_items:
+        if item.status == FactCheckStatus.UNVERIFIED and not item.source_url:
+            continue
+        fid = item.finding_id or f"EXT-{f_idx:03d}"
+        item.finding_id = fid
+        trail.append(
+            AuditTrailEntry(
+                finding_id=fid,
+                claim_a=item.claim,
+                claim_b=None,
+                comparison_basis=f"External check ({item.source_name or 'Domain knowledge'})",
+                classification=item.status.value,
+                confidence=item.confidence or "MEDIUM",
+                reason=item.explanation,
+                recommended_correction=item.recommended_correction,
+            )
+        )
+        f_idx += 1
+    return trail
 
 
 class DocumentFactChecker:
@@ -345,7 +850,6 @@ class DocumentFactChecker:
         chunks: Sequence[ChunkRecord],
         ui_keys: Optional[ProviderKeys],
     ) -> Tuple[List[ExtractedClaim], List[str], str]:
-        """Stage 1: Extract structured atomic claims across all sections."""
         batches: List[List[ChunkRecord]] = []
         cur_batch: List[ChunkRecord] = []
         cur_len = 0
@@ -372,11 +876,10 @@ class DocumentFactChecker:
         claim_counter = 1
 
         for batch_idx, batch in enumerate(batches):
-            formatted = []
-            for ch in batch:
-                hdr = f"[Page {ch.page_number} | Heading: {ch.section_heading or 'General'}]"
-                formatted.append(f"{hdr}\n{ch.content}")
-
+            formatted = [
+                f"[Page {ch.page_number} | Heading: {ch.section_heading or 'General'}]\n{ch.content}"
+                for ch in batch
+            ]
             prompt = EXTRACT_CLAIMS_PROMPT.format(
                 title=title,
                 sections_text="\n\n---\n\n".join(formatted),
@@ -384,11 +887,11 @@ class DocumentFactChecker:
             try:
                 raw_out, used = await self.router.generate(prompt, ui_keys=ui_keys, max_tokens=4096)
                 provider_used = used
+                parsed = _parse_json_payload(raw_out)
             except (NoAIKeysError, AllProvidersFailedError, json.JSONDecodeError):
                 if batch_idx == 0:
                     raise
                 break
-            parsed = _parse_json_payload(raw_out)
 
             default_page = batch[0].page_number
             default_heading = batch[0].section_heading
@@ -398,6 +901,9 @@ class DocumentFactChecker:
                 exact = str(item.get("exact_text") or "").strip()
                 if not exact:
                     continue
+                ext_ver = bool(item.get("is_externally_verifiable", True))
+                if not is_externally_verifiable_text(exact):
+                    ext_ver = False
                 extracted.append(
                     ExtractedClaim(
                         claim_id=f"C{claim_counter}",
@@ -410,13 +916,14 @@ class DocumentFactChecker:
                         geographic_scope=item.get("geographic_scope"),
                         population_or_group=item.get("population_or_group"),
                         conditions=item.get("conditions"),
+                        is_externally_verifiable=ext_ver,
                         section_heading=default_heading,
                         page_number=default_page,
                         paragraph_index=default_para,
                     )
                 )
                 sq = str(item.get("search_query") or "").strip()
-                if sq and sq not in search_queries:
+                if ext_ver and sq and sq not in search_queries:
                     search_queries.append(sq)
                 claim_counter += 1
 
@@ -427,7 +934,6 @@ class DocumentFactChecker:
         raw_conflicts: Sequence[Dict[str, Any]],
         claim_map: Dict[str, ExtractedClaim],
     ) -> List[FactCheckClaimItem]:
-        """Filters or downgrades LLM conflict findings that fail temporal or metric compatibility."""
         out: List[FactCheckClaimItem] = []
         for rc in raw_conflicts:
             ca = claim_map.get(str(rc.get("claim_a_id") or ""))
@@ -438,22 +944,21 @@ class DocumentFactChecker:
             except ValueError:
                 status = FactCheckStatus.INTERNAL_CONFLICT
 
-            explanation = str(rc.get("explanation") or "").strip()
-            if ca and cb:
+            if status == FactCheckStatus.INTERNAL_CONFLICT and ca and cb:
                 if not time_periods_overlap(ca.time_period, cb.time_period):
-                    # Non-overlapping centuries/years are NOT an internal contradiction
                     continue
                 if metrics_are_incompatible(ca.metric_and_denominator, cb.metric_and_denominator):
-                    # Different statistical denominators -> do not falsely mark as confirmed internal conflict
                     continue
 
             out.append(
                 FactCheckClaimItem(
-                    claim=str(rc.get("claim") or "Conflict detected").strip(),
+                    claim=str(rc.get("claim") or "Finding").strip(),
                     quote=str(rc.get("quote") or "").strip(),
                     status=status,
-                    explanation=explanation,
+                    explanation=str(rc.get("explanation") or "").strip(),
                     confidence=str(rc.get("confidence") or "MEDIUM").upper(),
+                    evidence_summary=str(rc.get("comparison_basis") or "").strip() or None,
+                    recommended_correction=str(rc.get("recommended_correction") or "").strip() or None,
                     section_heading=ca.section_heading if ca else None,
                     page_number=ca.page_number if ca else None,
                 )
@@ -463,11 +968,12 @@ class DocumentFactChecker:
     async def _analyze_contradictions_ai(
         self,
         claims: Sequence[ExtractedClaim],
+        raw_text: str,
         other_docs_str: str,
         ui_keys: Optional[ProviderKeys],
     ) -> List[FactCheckClaimItem]:
         if len(claims) < 2 and other_docs_str == "(None)":
-            return []
+            return detect_local_internal_conflicts(raw_text)
 
         claim_map = {c.claim_id: c for c in claims}
         compact_claims = [
@@ -485,6 +991,8 @@ class DocumentFactChecker:
             }
             for c in claims
         ]
+
+        ai_items: List[FactCheckClaimItem] = []
         if len(compact_claims) <= 150:
             prompt = CONTRADICTION_ANALYSIS_PROMPT.format(
                 claims_json=json.dumps(compact_claims, indent=1),
@@ -492,30 +1000,35 @@ class DocumentFactChecker:
             )
             raw_out, _ = await self.router.generate(prompt, ui_keys=ui_keys, max_tokens=4096)
             parsed = _parse_json_payload(raw_out)
-            return self._enforce_compatibility_gate(parsed.get("conflicts") or [], claim_map)
+            ai_items = self._enforce_compatibility_gate(parsed.get("conflicts") or [], claim_map)
+        else:
+            seen_keys = set()
+            for start in range(0, len(compact_claims), 100):
+                chunk_claims = compact_claims[start : start + 140]
+                prompt = CONTRADICTION_ANALYSIS_PROMPT.format(
+                    claims_json=json.dumps(chunk_claims, indent=1),
+                    other_docs=other_docs_str,
+                )
+                try:
+                    raw_out, _ = await self.router.generate(prompt, ui_keys=ui_keys, max_tokens=4096)
+                    parsed = _parse_json_payload(raw_out)
+                    for item in self._enforce_compatibility_gate(parsed.get("conflicts") or [], claim_map):
+                        k = item.claim.lower().strip()
+                        if k not in seen_keys:
+                            seen_keys.add(k)
+                            ai_items.append(item)
+                except (AllProvidersFailedError, json.JSONDecodeError):
+                    continue
 
-        # For massive documents (>150 claims), group by subject + run overlapping passes
-        all_conflicts: List[FactCheckClaimItem] = []
-        seen_keys = set()
-        step = 100
-        win = 140
-        for start in range(0, len(compact_claims), step):
-            chunk_claims = compact_claims[start : start + win]
-            prompt = CONTRADICTION_ANALYSIS_PROMPT.format(
-                claims_json=json.dumps(chunk_claims, indent=1),
-                other_docs=other_docs_str,
-            )
-            try:
-                raw_out, _ = await self.router.generate(prompt, ui_keys=ui_keys, max_tokens=4096)
-                parsed = _parse_json_payload(raw_out)
-                for item in self._enforce_compatibility_gate(parsed.get("conflicts") or [], claim_map):
-                    key = item.claim.lower().strip()
-                    if key not in seen_keys:
-                        seen_keys.add(key)
-                        all_conflicts.append(item)
-            except (AllProvidersFailedError, json.JSONDecodeError):
-                continue
-        return all_conflicts
+        # Supplement with deterministic math/date checks if LLM missed exact arithmetic
+        det_math = _check_date_duration_errors(_extract_sentences(raw_text)) + _check_percentage_and_math(
+            _extract_sentences(raw_text)
+        )
+        existing = {i.claim.lower()[:45] for i in ai_items}
+        for dm in det_math:
+            if dm.claim.lower()[:45] not in existing:
+                ai_items.append(dm)
+        return ai_items
 
     async def _verify_claims_ai(
         self,
@@ -526,14 +1039,16 @@ class DocumentFactChecker:
         source_map = {s.url: s for s in sources}
         sources_str = (
             "\n\n".join(
-                f"[{s.authority_tier} | {s.source_name} (via {s.discovery_platform or 'Web'}, {s.publication_year or 'n.d.'})] {s.title} ({s.url}): {s.extract}"
+                f"[{s.authority_tier} | {s.source_name} (via {s.discovery_platform or 'Web'}, relevance={s.relevance_score})] {s.title} ({s.url}): {s.extract}"
                 for s in sources
             )
             if sources
-            else "(No external sources retrieved)"
+            else "(No relevant external sources retrieved)"
         )
 
-        claims_to_check = list(claims[:MAX_CLAIMS_TO_VERIFY]) if MAX_CLAIMS_TO_VERIFY is not None else list(claims)
+        claims_to_check = (
+            list(claims[:MAX_CLAIMS_TO_VERIFY]) if MAX_CLAIMS_TO_VERIFY is not None else list(claims)
+        )
         batch_size = 18
         factual_items: List[FactCheckClaimItem] = []
         summaries: List[str] = []
@@ -553,6 +1068,7 @@ class DocumentFactChecker:
                 if i == 0:
                     raise
                 break
+
             s_part = str(parsed.get("summary") or "").strip()
             if s_part:
                 summaries.append(s_part)
@@ -570,7 +1086,6 @@ class DocumentFactChecker:
                 url = r.get("source_url") or None
                 matched_src = source_map.get(url) if url else None
                 if url and not matched_src:
-                    # Drop hallucinated URLs not present in retrieved sources
                     url = None
 
                 if matched_src:
@@ -586,7 +1101,9 @@ class DocumentFactChecker:
                         status=status,
                         explanation=str(r.get("explanation") or "").strip(),
                         confidence=str(r.get("confidence") or "MEDIUM").upper(),
+                        evidence_strength=str(r.get("evidence_strength") or "").strip() or None,
                         evidence_summary=str(r.get("evidence_summary") or "").strip() or None,
+                        recommended_correction=str(r.get("recommended_correction") or "").strip() or None,
                         source_url=url,
                         source_name=r.get("source_name") or (matched_src.source_name if matched_src else None),
                         authority_tier=matched_src.authority_tier if matched_src else None,
@@ -608,17 +1125,32 @@ class DocumentFactChecker:
         reason: str,
     ) -> FactCheckReport:
         extracted = _fallback_extract_claims(chunks)
-        internal_conflicts = detect_local_internal_conflicts(raw_text)
+        internal_items = detect_local_internal_conflicts(raw_text)
         factual_checks: List[FactCheckClaimItem] = []
+
+        # Mark internal-only / unnamed-entity claims honestly instead of calling them externally verified
+        internal_only_count = sum(1 for c in extracted if not c.is_externally_verifiable)
+        if internal_only_count > 0:
+            factual_checks.append(
+                FactCheckClaimItem(
+                    claim=f"{internal_only_count} internal/organizational statement(s) cannot be verified externally",
+                    quote="",
+                    status=FactCheckStatus.NOT_EXTERNALLY_VERIFIABLE,
+                    explanation="Claims about unnamed companies, agencies, or internal surveys require primary filings rather than public scholarly APIs.",
+                    confidence="HIGH",
+                    evidence_strength="None",
+                )
+            )
 
         for src in sources:
             factual_checks.append(
                 FactCheckClaimItem(
-                    claim=f"Reference ({src.source_name}): {src.title}",
+                    claim=f"Relevant reference ({src.source_name}, relevance {src.relevance_score:.2f}): {src.title}",
                     quote="",
                     status=FactCheckStatus.UNVERIFIED,
                     explanation=src.extract,
                     confidence="LOW",
+                    evidence_strength="None",
                     source_url=src.url,
                     source_name=src.source_name,
                     authority_tier=src.authority_tier,
@@ -628,24 +1160,30 @@ class DocumentFactChecker:
         if not factual_checks:
             factual_checks.append(
                 FactCheckClaimItem(
-                    claim="External claim verification unavailable without AI keys or network reachability",
+                    claim="No relevant external references matched verifiable claims",
                     quote="",
                     status=FactCheckStatus.UNVERIFIED,
-                    explanation="Add a working Gemini, Groq, or OpenRouter key in API Keys for full multi-stage claim verification.",
+                    explanation="Add an active Gemini, Groq, or OpenRouter key in API Keys for full semantic claim-by-claim verification.",
                     confidence="LOW",
+                    evidence_strength="None",
                 )
             )
 
-        coverage_note = (
-            f"Reference Fallback Mode: scanned {len(extracted)} extracted statements locally "
-            f"and retrieved {len(sources)} external reference(s). Full claim-by-claim verification requires an active AI key."
+        confirmed_cnt = sum(1 for i in internal_items if i.status == FactCheckStatus.INTERNAL_CONFLICT)
+        potential_cnt = sum(
+            1
+            for i in internal_items
+            if i.status in (FactCheckStatus.POTENTIAL_INCONSISTENCY, FactCheckStatus.MATH_OR_DATE_ERROR)
         )
+        gaps_cnt = sum(1 for i in internal_items if i.status == FactCheckStatus.LOGICAL_OR_STATISTICAL_GAP)
 
-        wiki_compat = [
-            {"title": s.title, "url": s.url, "extract": s.extract}
-            for s in sources
-            if s.source_name == "Wikipedia"
-        ]
+        audit_trail = _build_audit_trail(internal_items, factual_checks)
+
+        coverage_note = (
+            f"Reference Fallback Mode ({reason}): ran local typed-unit, date-math, and reasoning checks across "
+            f"{len(extracted)} extracted statements ({confirmed_cnt} direct conflict(s), {potential_cnt} math/potential issue(s), "
+            f"{gaps_cnt} logical/statistical gap(s)). 0 claims were verified externally by AI."
+        )
 
         return FactCheckReport(
             document_id=doc_id,
@@ -657,19 +1195,25 @@ class DocumentFactChecker:
             coverage_note=coverage_note,
             total_claims_extracted=len(extracted),
             total_claims_checked=0,
-            confirmed_contradictions_count=len(internal_conflicts),
-            potential_inconsistencies_count=0,
+            confirmed_contradictions_count=confirmed_cnt,
+            potential_inconsistencies_count=potential_cnt,
+            logical_gaps_count=gaps_cnt,
             external_errors_count=0,
             supported_count=0,
             unverified_count=len(factual_checks),
             sources_discovered_count=discovered_count,
-            sources_evaluated_count=sum(1 for s in sources if s.evaluation_status != "DISCOVERED"),
+            sources_evaluated_count=0,
+            audit_trail=audit_trail,
             extracted_claims=extracted,
-            internal_conflicts=internal_conflicts,
+            internal_conflicts=internal_items,
             factual_checks=factual_checks,
-            items=[*internal_conflicts, *factual_checks],
+            items=[*internal_items, *factual_checks],
             sources=sources,
-            wikipedia_sources=wiki_compat,
+            wikipedia_sources=[
+                {"title": s.title, "url": s.url, "extract": s.extract}
+                for s in sources
+                if s.source_name == "Wikipedia"
+            ],
         )
 
     async def run_fact_check(
@@ -691,13 +1235,13 @@ class DocumentFactChecker:
             extracted_claims, ai_queries, provider_used = await self._extract_claims_ai(
                 title, chunks, ui_keys
             )
-            topic_queries = ai_queries or extract_search_queries(title, raw_text, limit=8)
+            topic_queries = ai_queries or extract_search_queries(title, raw_text, limit=12)
             domain, sources, discovered_count = await gather_sources_for_topics(
                 title, raw_text, topic_queries=topic_queries, max_sources=28
             )
 
             internal_conflicts = await self._analyze_contradictions_ai(
-                extracted_claims, other_docs_str, ui_keys
+                extracted_claims, raw_text, other_docs_str, ui_keys
             )
             factual_checks, summaries, verify_provider = await self._verify_claims_ai(
                 extracted_claims, sources, ui_keys
@@ -705,9 +1249,9 @@ class DocumentFactChecker:
             provider_used = verify_provider or provider_used
 
         except (NoAIKeysError, AllProvidersFailedError, json.JSONDecodeError) as exc:
-            fallback_queries = extract_search_queries(title, raw_text, limit=8)
+            fallback_queries = extract_search_queries(title, raw_text, limit=10)
             domain, sources, discovered_count = await gather_sources_for_topics(
-                title, raw_text, topic_queries=fallback_queries, max_sources=24
+                title, raw_text, topic_queries=fallback_queries, max_sources=16
             )
             report = self._build_no_ai_fallback_report(
                 doc_id=doc_id,
@@ -721,45 +1265,42 @@ class DocumentFactChecker:
             await self.db.save_fact_check(report)
             return report
 
-        confirmed_count = sum(
-            1 for i in internal_conflicts if i.status == FactCheckStatus.INTERNAL_CONFLICT
-        )
+        confirmed_count = sum(1 for i in internal_conflicts if i.status == FactCheckStatus.INTERNAL_CONFLICT)
         potential_count = sum(
-            1 for i in internal_conflicts if i.status == FactCheckStatus.POTENTIAL_INCONSISTENCY
+            1
+            for i in internal_conflicts
+            if i.status in (FactCheckStatus.POTENTIAL_INCONSISTENCY, FactCheckStatus.MATH_OR_DATE_ERROR)
         )
-        ext_errors = sum(
-            1 for f in factual_checks if f.status == FactCheckStatus.FACTUALLY_INCONSISTENT
-        )
+        gaps_cnt = sum(1 for i in internal_conflicts if i.status == FactCheckStatus.LOGICAL_OR_STATISTICAL_GAP)
+        ext_errors = sum(1 for f in factual_checks if f.status == FactCheckStatus.FACTUALLY_INCONSISTENT)
         supported_cnt = sum(1 for f in factual_checks if f.status == FactCheckStatus.SUPPORTED)
-        unverified_cnt = sum(1 for f in factual_checks if f.status == FactCheckStatus.UNVERIFIED)
-        evaluated_cnt = sum(1 for s in sources if s.evaluation_status != "DISCOVERED")
+        unverified_cnt = sum(
+            1
+            for f in factual_checks
+            if f.status in (FactCheckStatus.UNVERIFIED, FactCheckStatus.NOT_EXTERNALLY_VERIFIABLE)
+        )
+        evaluated_cnt = sum(1 for s in sources if s.evaluation_status in ("SUPPORTS", "CONTRADICTS", "RELEVANT"))
 
         notes: List[str] = []
         if MAX_EXTRACTION_CHARS is not None and len(raw_text) > MAX_EXTRACTION_CHARS:
             notes.append(f"Document truncated at {MAX_EXTRACTION_CHARS:,} characters during extraction.")
         if len(factual_checks) < len(extracted_claims):
-            notes.append(
-                f"Verified {len(factual_checks)} of {len(extracted_claims)} extracted claims."
-            )
+            notes.append(f"Verified {len(factual_checks)} of {len(extracted_claims)} extracted claims.")
         if len(sources) < 10:
             notes.append(
-                f"Retrieved {len(sources)} distinct external sources from public APIs (fewer than 10 relevant records were available)."
+                f"Retrieved {len(sources)} relevant external sources from public APIs (fewer than 10 relevant records were available)."
             )
         coverage_note = " ".join(notes) if notes else (
             f"Extracted {len(extracted_claims)} claims across {len(chunks)} document sections; "
-            f"checked {len(factual_checks)} claims against {len(sources)} external sources."
+            f"checked {len(factual_checks)} claims against {evaluated_cnt} relevant external sources."
         )
 
         summary = " ".join(summaries) if summaries else (
             f"Checked {len(factual_checks)} claims: {confirmed_count} internal conflict(s), "
-            f"{ext_errors} factual error(s), {unverified_cnt} unverified."
+            f"{potential_count} potential/math issue(s), {gaps_cnt} logical gap(s), {ext_errors} external error(s)."
         )
 
-        wiki_compat = [
-            {"title": s.title, "url": s.url, "extract": s.extract}
-            for s in sources
-            if s.source_name == "Wikipedia"
-        ]
+        audit_trail = _build_audit_trail(internal_conflicts, factual_checks)
 
         report = FactCheckReport(
             document_id=doc_id,
@@ -773,17 +1314,23 @@ class DocumentFactChecker:
             total_claims_checked=len(factual_checks),
             confirmed_contradictions_count=confirmed_count,
             potential_inconsistencies_count=potential_count,
+            logical_gaps_count=gaps_cnt,
             external_errors_count=ext_errors,
             supported_count=supported_cnt,
             unverified_count=unverified_cnt,
             sources_discovered_count=discovered_count,
             sources_evaluated_count=evaluated_cnt,
+            audit_trail=audit_trail,
             extracted_claims=extracted_claims,
             internal_conflicts=internal_conflicts,
             factual_checks=factual_checks,
             items=[*internal_conflicts, *factual_checks],
             sources=sources,
-            wikipedia_sources=wiki_compat,
+            wikipedia_sources=[
+                {"title": s.title, "url": s.url, "extract": s.extract}
+                for s in sources
+                if s.source_name == "Wikipedia"
+            ],
         )
         await self.db.save_fact_check(report)
         return report

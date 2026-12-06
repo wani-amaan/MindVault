@@ -235,7 +235,7 @@ def test_fact_check_fallback_no_keys_and_ai_separated_report(
                     },
                 ]
             }), "gemini (key #1)"
-        if "Analyze ALL extracted claims below" in prompt:
+        if "Audit ALL extracted claims below" in prompt:
             return json.dumps({
                 "conflicts": [
                     {
@@ -414,7 +414,7 @@ def test_large_pasted_document_multi_window_fact_check(
                     }
                 ]
             }), "gemini (key #1)"
-        if "Analyze ALL extracted claims below" in prompt:
+        if "Audit ALL extracted claims below" in prompt:
             return json.dumps({"conflicts": []}), "gemini (key #1)"
         return json.dumps({
             "summary": "Checked extracted latency claims.",
@@ -482,7 +482,7 @@ def test_full_document_over_100k_chars_verified_without_cutoff(
                     }
                 ]
             }), "gemini (key #1)"
-        if "Analyze ALL extracted claims below" in prompt:
+        if "Audit ALL extracted claims below" in prompt:
             return json.dumps({"conflicts": []}), "gemini (key #1)"
         parsed_req = json.loads(prompt.split("CLAIMS TO VERIFY:\n")[1].split("\n\nAUTHORITATIVE SOURCES:")[0])
         return json.dumps({

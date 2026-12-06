@@ -260,7 +260,8 @@ async def export_fact_check_markdown(doc_id: str) -> Dict[str, Any]:
         f"- **Provider:** {report.provider_used}",
         f"- **Claims Extracted / Checked:** {report.total_claims_extracted} / {report.total_claims_checked}",
         f"- **Confirmed Contradictions:** {report.confirmed_contradictions_count}",
-        f"- **Potential Inconsistencies:** {report.potential_inconsistencies_count}",
+        f"- **Potential / Math Issues:** {report.potential_inconsistencies_count}",
+        f"- **Logical / Statistical Gaps:** {report.logical_gaps_count}",
         f"- **External Factual Errors:** {report.external_errors_count}",
         f"- **Supported / Unverified:** {report.supported_count} / {report.unverified_count}",
         f"- **Sources Discovered / Evaluated:** {report.sources_discovered_count} / {report.sources_evaluated_count}",
@@ -299,6 +300,19 @@ async def export_fact_check_markdown(doc_id: str) -> Dict[str, Any]:
                 lines.append(f"Reference ({src_label}): {item.source_url}")
             lines.append("")
 
+    if report.audit_trail:
+        lines.extend(["## Analysis Audit Trail", ""])
+        for entry in report.audit_trail:
+            lines.append(
+                f"- **{entry.finding_id} [{entry.classification} | {entry.confidence}]** "
+                f"{entry.claim_a}" + (f" vs {entry.claim_b}" if entry.claim_b else "")
+            )
+            lines.append(f"  - Basis: {entry.comparison_basis}")
+            lines.append(f"  - Reason: {entry.reason}")
+            if entry.recommended_correction:
+                lines.append(f"  - Correction: {entry.recommended_correction}")
+        lines.append("")
+
     if report.sources:
         lines.append("## Authoritative Sources Checked")
         for s in report.sources:
@@ -317,6 +331,13 @@ async def export_fact_check_markdown(doc_id: str) -> Dict[str, Any]:
 
 
 # --- AI Key Connection Tester ---
+
+@app.get("/ai/status", tags=["AI"])
+async def get_ai_status() -> Dict[str, Any]:
+    pool = _router.collect_key_pool(None)
+    counts = {k: len(v) for k, v in pool.items()}
+    return {"env_keys": counts, "total_env_keys": sum(counts.values())}
+
 
 @app.post("/ai/test-keys", tags=["AI"])
 async def test_ai_keys(payload: Optional[ProviderKeys] = None) -> Dict[str, Any]:

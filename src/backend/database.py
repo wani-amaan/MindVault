@@ -10,6 +10,7 @@ from typing import Any, Dict, List, Optional
 import aiosqlite
 
 from src.backend.models import (
+    AuditTrailEntry,
     AuthoritativeSource,
     ChunkRecord,
     DocumentRecord,
@@ -66,11 +67,13 @@ CREATE TABLE IF NOT EXISTS fact_checks (
     total_claims_checked INTEGER NOT NULL DEFAULT 0,
     confirmed_contradictions_count INTEGER NOT NULL DEFAULT 0,
     potential_inconsistencies_count INTEGER NOT NULL DEFAULT 0,
+    logical_gaps_count INTEGER NOT NULL DEFAULT 0,
     external_errors_count INTEGER NOT NULL DEFAULT 0,
     supported_count INTEGER NOT NULL DEFAULT 0,
     unverified_count INTEGER NOT NULL DEFAULT 0,
     sources_discovered_count INTEGER NOT NULL DEFAULT 0,
     sources_evaluated_count INTEGER NOT NULL DEFAULT 0,
+    audit_trail_json TEXT NOT NULL DEFAULT '[]',
     extracted_claims_json TEXT NOT NULL DEFAULT '[]',
     internal_conflicts_json TEXT NOT NULL DEFAULT '[]',
     factual_checks_json TEXT NOT NULL DEFAULT '[]',
@@ -116,11 +119,13 @@ class DatabaseEngine:
                 ("total_claims_checked", "INTEGER NOT NULL DEFAULT 0"),
                 ("confirmed_contradictions_count", "INTEGER NOT NULL DEFAULT 0"),
                 ("potential_inconsistencies_count", "INTEGER NOT NULL DEFAULT 0"),
+                ("logical_gaps_count", "INTEGER NOT NULL DEFAULT 0"),
                 ("external_errors_count", "INTEGER NOT NULL DEFAULT 0"),
                 ("supported_count", "INTEGER NOT NULL DEFAULT 0"),
                 ("unverified_count", "INTEGER NOT NULL DEFAULT 0"),
                 ("sources_discovered_count", "INTEGER NOT NULL DEFAULT 0"),
                 ("sources_evaluated_count", "INTEGER NOT NULL DEFAULT 0"),
+                ("audit_trail_json", "TEXT NOT NULL DEFAULT '[]'"),
                 ("extracted_claims_json", "TEXT NOT NULL DEFAULT '[]'"),
                 ("internal_conflicts_json", "TEXT NOT NULL DEFAULT '[]'"),
                 ("factual_checks_json", "TEXT NOT NULL DEFAULT '[]'"),
@@ -310,12 +315,12 @@ class DatabaseEngine:
                     id, document_id, summary, provider_used, domain_detected, mode,
                     status_note, coverage_note, total_claims_extracted, total_claims_checked,
                     confirmed_contradictions_count, potential_inconsistencies_count,
-                    external_errors_count, supported_count, unverified_count,
+                    logical_gaps_count, external_errors_count, supported_count, unverified_count,
                     sources_discovered_count, sources_evaluated_count,
-                    extracted_claims_json, internal_conflicts_json, factual_checks_json,
+                    audit_trail_json, extracted_claims_json, internal_conflicts_json, factual_checks_json,
                     items_json, sources_json, wikipedia_sources_json, created_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     report.id,
@@ -330,11 +335,13 @@ class DatabaseEngine:
                     report.total_claims_checked,
                     report.confirmed_contradictions_count,
                     report.potential_inconsistencies_count,
+                    report.logical_gaps_count,
                     report.external_errors_count,
                     report.supported_count,
                     report.unverified_count,
                     report.sources_discovered_count,
                     report.sources_evaluated_count,
+                    json.dumps([a.model_dump() for a in report.audit_trail]),
                     json.dumps([c.model_dump() for c in report.extracted_claims]),
                     json.dumps([i.model_dump() for i in report.internal_conflicts]),
                     json.dumps([i.model_dump() for i in report.factual_checks]),
@@ -378,6 +385,9 @@ class DatabaseEngine:
                         i for i in items if i.status not in (FactCheckStatus.INTERNAL_CONFLICT, FactCheckStatus.POTENTIAL_INCONSISTENCY)
                     ]
 
+                audit_trail = [
+                    AuditTrailEntry(**a) for a in json.loads(data.get("audit_trail_json") or "[]")
+                ]
                 extracted = [
                     ExtractedClaim(**c) for c in json.loads(data.get("extracted_claims_json") or "[]")
                 ]
@@ -397,11 +407,13 @@ class DatabaseEngine:
                     total_claims_checked=int(data.get("total_claims_checked") or 0),
                     confirmed_contradictions_count=int(data.get("confirmed_contradictions_count") or 0),
                     potential_inconsistencies_count=int(data.get("potential_inconsistencies_count") or 0),
+                    logical_gaps_count=int(data.get("logical_gaps_count") or 0),
                     external_errors_count=int(data.get("external_errors_count") or 0),
                     supported_count=int(data.get("supported_count") or 0),
                     unverified_count=int(data.get("unverified_count") or 0),
                     sources_discovered_count=int(data.get("sources_discovered_count") or 0),
                     sources_evaluated_count=int(data.get("sources_evaluated_count") or 0),
+                    audit_trail=audit_trail,
                     extracted_claims=extracted,
                     internal_conflicts=internal_conflicts,
                     factual_checks=factual_checks,

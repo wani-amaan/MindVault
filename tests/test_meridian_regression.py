@@ -333,7 +333,7 @@ async def test_cross_chunk_conflicts_railway_external_error_unverified_and_parti
                     },
                 ]
             }), "gemini (key #1)"
-        if "Analyze ALL extracted claims below" in prompt:
+        if "Audit ALL extracted claims below" in prompt:
             # Verify claims from chunk 0 AND chunk 16 are both present in Stage 2
             assert "1427" in prompt and "1939 to 1945" in prompt
             return json.dumps({

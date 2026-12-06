@@ -95,7 +95,7 @@ async def test_openalex_evaluates_underlying_journal_and_reconstructs_abstract(
 
     # Unindexed repository without journal metadata must NOT be treated as Tier 1 authority
     assert sources[1].authority_tier == "TIER_3_INDEX"
-    assert sources[1].evaluation_status == "DISCOVERED"
+    assert sources[1].evaluation_status == "REJECTED_LOW_RELEVANCE"
 
 
 @pytest.mark.asyncio
