@@ -115,21 +115,21 @@ MindVault checks UI keys first, then `.env` keys, falls back across active model
 
 ```text
 MindVault/
-??? src/backend/
-?   ??? main.py                  # FastAPI routes, streaming upload, export & offline QA
-?   ??? models.py                # Pydantic v2 schemas
-?   ??? database.py              # SQLite WAL, indexes, batch inserts & FTS5 search
-?   ??? ingestion.py             # Structure-preserving chunking, PDF/TXT/MD & Vision OCR
-?   ??? ai_router.py             # Multi-provider key router, model fallback & Vision OCR
-?   ??? authoritative_sources.py # Concurrent OpenAlex/Crossref/PubMed/arXiv/Wiki fetcher
-?   ??? fact_checker.py          # 4-stage atomic extraction, compatibility gate & verification
-??? mindvault-ui/
-?   ??? src/                     # React 19 + TypeScript UI & Axios client
-?   ??? src-tauri/               # Tauri v2 desktop shell
-??? tests/                       # 26 unit, integration & regression tests
-??? start_mindvault.bat          # Windows 1-click launcher
-??? .env.example                 # Environment variable template
-??? pyproject.toml               # Python dependencies & pytest config
+├── src/backend/
+│   ├── main.py                  # FastAPI routes, streaming upload, export & offline QA
+│   ├── models.py                # Pydantic v2 schemas
+│   ├── database.py              # SQLite WAL, indexes, batch inserts & FTS5 search
+│   ├── ingestion.py             # Structure-preserving chunking, PDF/TXT/MD & Vision OCR
+│   ├── ai_router.py             # Multi-provider key router, model fallback & Vision OCR
+│   ├── authoritative_sources.py # Concurrent OpenAlex/Crossref/PubMed/arXiv/Wiki fetcher
+│   └── fact_checker.py          # 4-stage atomic extraction, compatibility gate & verification
+├── mindvault-ui/
+│   ├── src/                     # React 19 + TypeScript UI & Axios client
+│   └── src-tauri/               # Tauri v2 desktop shell
+├── tests/                       # 26 unit, integration & regression tests
+├── start_mindvault.bat          # Windows 1-click launcher
+├── .env.example                 # Environment variable template
+└── pyproject.toml               # Python dependencies & pytest config
 ```
 
 ```powershell
