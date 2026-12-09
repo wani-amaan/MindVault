@@ -324,8 +324,8 @@ def _extract_typed_quantities(sentence: str) -> List[TypedQuantity]:
         except ValueError:
             continue
 
-        start_w = max(0, m.start() - 45)
-        end_w = min(len(stripped), m.end() + 45)
+        start_w = max(0, m.start() - 80)
+        end_w = min(len(stripped), m.end() + 80)
         ctx = stripped[start_w:end_w].lower()
 
         if cur_sym or unit_word in ("crore", "lakh"):
@@ -457,7 +457,7 @@ def _check_percentage_and_math(sentences: Sequence[str]) -> List[FactCheckClaimI
     """Verifies arithmetic consistency on 'from A to B' / 'B vs previous A' percentage changes and pp vs %."""
     findings: List[FactCheckClaimItem] = []
     for idx, s in enumerate(sentences):
-        sl = s.lower()
+        sl = _strip_calendar_dates(s).lower()
         # 1. Currency or count change with stated percentage: "850 crore ... 20% decline compared with 1,000 crore"
         m_rev = re.search(
             r"(?:\$|\u20ac|\u00a3|\u20b9)?\s*(\d[\d,]*(?:\.\d+)?)\s*(?:crore|lakh|million|billion)?.*?"
@@ -495,8 +495,8 @@ def _check_percentage_and_math(sentences: Sequence[str]) -> List[FactCheckClaimI
                 pp_diff = round(b - a, 2)
                 rel_pct = round((b - a) / a * 100.0, 1)
                 context_window = " ".join(sentences[idx : min(len(sentences), idx + 4)]).lower()
-                has_pp = re.search(rf"\b{pp_diff:g}\s*%\b", context_window)
-                has_rel = re.search(rf"\b{rel_pct:.1f}\s*%\b", context_window)
+                has_pp = re.search(rf"\b{pp_diff:g}\s*%", context_window)
+                has_rel = re.search(rf"\b{rel_pct:.1f}\s*%", context_window)
                 if has_pp and has_rel:
                     findings.append(
                         FactCheckClaimItem(

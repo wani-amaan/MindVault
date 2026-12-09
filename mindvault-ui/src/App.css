@@ -1379,3 +1379,52 @@ textarea {
   font-size: 0.92rem;
   color: var(--text-main);
 }
+
+.mv-status-sub {
+  font-size: 0.74rem;
+  color: var(--text-muted);
+  margin-bottom: 6px;
+}
+
+.fact-card.status-MATH_OR_DATE_ERROR {
+  border-left-color: #b91c1c;
+}
+
+.badge-MATH_OR_DATE_ERROR {
+  background-color: rgba(185, 28, 28, 0.12);
+  color: #b91c1c;
+}
+
+.mv-app[data-theme="dark"] .badge-MATH_OR_DATE_ERROR {
+  color: #f87171;
+}
+
+.fact-card.status-LOGICAL_OR_STATISTICAL_GAP {
+  border-left-color: #0369a1;
+}
+
+.badge-LOGICAL_OR_STATISTICAL_GAP {
+  background-color: rgba(3, 105, 161, 0.12);
+  color: #0369a1;
+}
+
+.mv-app[data-theme="dark"] .badge-LOGICAL_OR_STATISTICAL_GAP {
+  color: #7dd3fc;
+}
+
+.fact-card.status-NOT_EXTERNALLY_VERIFIABLE {
+  border-left-color: #71717a;
+}
+
+.badge-NOT_EXTERNALLY_VERIFIABLE {
+  background-color: var(--bg-card);
+  color: var(--text-muted);
+}
+
+.correction-note {
+  margin-top: 7px;
+  font-size: 0.81rem;
+  color: var(--text-muted);
+  border-top: 1px dashed var(--border);
+  padding-top: 6px;
+}

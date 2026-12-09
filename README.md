@@ -5,7 +5,7 @@
 [![Version](https://img.shields.io/badge/Version-v1.0.0-1f3a5f.svg)](CHANGELOG.md)
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/Python-3.12%2B-3776AB.svg)](pyproject.toml)
-[![Tests](https://img.shields.io/badge/Tests-26%20Passing-15803d.svg)](tests/)
+[![Tests](https://img.shields.io/badge/Tests-29%20Passing-15803d.svg)](tests/)
 
 MindVault is a local desktop and web app for reading PDFs and notes, checking them for internal contradictions and factual errors, and asking grounded questions with section citations.
 
@@ -70,7 +70,7 @@ npm run tauri dev
 - **Document & Note Library (up to 100 MB):** Streamed uploads for `.pdf`, `.txt`, and `.md` files plus pasted notes with live word/character counts, SHA-256 deduplication, and SQLite WAL storage (`data/mindvault.db`).
 - **Scanned PDF Support:** Automatically runs local Tesseract (if installed) or Gemini/OpenRouter Vision OCR on up to 15 image-only PDF pages when no embedded text is found.
 - **Reader & Full-Text Search:** Side-by-side full document text and numbered page sections indexed with SQLite FTS5 (`porter unicode61` + BM25) and keyword highlighting.
-- **Two-Column Fact-Check & Consistency:** Extracts atomic claims across all sections, compares them document-wide using time-period and metric compatibility checks, retrieves references concurrently across OpenAlex, Crossref, PubMed, arXiv, DuckDuckGo, and Wikipedia (excluding social media and video domains), and separates **Internal & Cross-Doc Conflicts** from **External Factual Checks**. Reports include claim/source coverage counts and export as Markdown to `Downloads`.
+- **Two-Column Verification & Analysis Audit Trail:** Extracts atomic claims across all sections, applies unit/metric/time-range compatibility gates plus date-duration and percentage-math checks, retrieves relevant references concurrently across OpenAlex, Crossref, PubMed, arXiv, DuckDuckGo, and Wikipedia (filtering out social media and low-relevance hits), and separates **Internal, Math & Reasoning** from **External Factual Checks** with an expandable **Analysis Audit Trail** and Markdown export to `Downloads`.
 - **Grounded Document Chat:** Answers scoped to one document or your entire library with collapsible `Sources (N)` citations, plus clean refusal handling when your files do not cover the question.
 - **Zero-Key Fallback Mode:** Without any API keys (or if all keys fail), Fact-Check runs deterministic numerical conflict checks plus live public reference lookups, and Document Chat switches to extractive sentence-ranking search.
 
@@ -126,7 +126,7 @@ MindVault/
 ├── mindvault-ui/
 │   ├── src/                     # React 19 + TypeScript UI & Axios client
 │   └── src-tauri/               # Tauri v2 desktop shell
-├── tests/                       # 26 unit, integration & regression tests
+├── tests/                       # 29 unit, integration & regression tests
 ├── start_mindvault.bat          # Windows 1-click launcher
 ├── .env.example                 # Environment variable template
 └── pyproject.toml               # Python dependencies & pytest config

@@ -35,7 +35,7 @@ import "./App.css";
 
 type TabId = "ingest" | "reader" | "factcheck" | "chat";
 type ThemeMode = "light" | "dark";
-type FactualFilter = "ALL" | "FACTUALLY_INCONSISTENT" | "SUPPORTED" | "UNVERIFIED";
+type FactualFilter = "ALL" | "FACTUALLY_INCONSISTENT" | "SUPPORTED" | "NOT_EXTERNALLY_VERIFIABLE" | "UNVERIFIED";
 
 const STORAGE_KEYS_ID = "mindvault_ui_api_keys_v1";
 const STORAGE_THEME_ID = "mindvault_theme_v1";
@@ -119,6 +119,12 @@ function formatStatusLabel(status: FactCheckStatus): string {
       return "Internal Conflict";
     case "POTENTIAL_INCONSISTENCY":
       return "Potential Inconsistency";
+    case "MATH_OR_DATE_ERROR":
+      return "Math / Date Error";
+    case "LOGICAL_OR_STATISTICAL_GAP":
+      return "Logical / Statistical Gap";
+    case "NOT_EXTERNALLY_VERIFIABLE":
+      return "Not Externally Verifiable";
     default:
       return "Unverified";
   }
@@ -303,6 +309,10 @@ export function App() {
   const [showKeys, setShowKeys] = useState(false);
   const [testLoading, setTestLoading] = useState(false);
   const [testResult, setTestResult] = useState<{ ok: boolean; text: string } | null>(null);
+  const [envKeyCount, setEnvKeyCount] = useState<number>(0);
+  const [aiStatusState, setAiStatusState] = useState<"untested" | "valid" | "failed">("untested");
+  const [aiStatusDetail, setAiStatusDetail] = useState<string>("Not validated yet");
+  const [showAuditTrail, setShowAuditTrail] = useState<boolean>(false);
 
   const buildKeysPayload = (): ProviderKeysPayload => ({
     gemini_keys: parseKeyList(rawKeys.gemini),
@@ -343,6 +353,9 @@ export function App() {
   useEffect(() => {
     if (backendOnline) {
       refreshDocuments();
+      MindVaultAPI.getAiStatus()
+        .then((st) => setEnvKeyCount(st.total_env_keys || 0))
+        .catch(() => {});
     }
   }, [backendOnline]);
 
@@ -490,6 +503,13 @@ export function App() {
       const report = await MindVaultAPI.runFactCheck(selectedDocId, buildKeysPayload());
       setFactReport(report);
       setFactualFilter("ALL");
+      if (report.mode === "ai") {
+        setAiStatusState("valid");
+        setAiStatusDetail(`Active (${report.provider_used})`);
+      } else {
+        setAiStatusState("failed");
+        setAiStatusDetail(report.status_note || "Fallback active");
+      }
     } catch (err: any) {
       setFactError(
         err.response?.data?.detail || err.message || "Fact-check could not be completed."
@@ -566,15 +586,17 @@ export function App() {
     setTestResult(null);
     try {
       const res = await MindVaultAPI.testApiKeys(buildKeysPayload());
+      setAiStatusState("valid");
+      setAiStatusDetail(`Validated (${res.provider})`);
       setTestResult({
         ok: true,
         text: `Connected successfully via ${res.provider}.`,
       });
     } catch (err: any) {
-      setTestResult({
-        ok: false,
-        text: err.response?.data?.detail || err.message || "Connection test failed.",
-      });
+      const errMsg = err.response?.data?.detail || err.message || "Connection test failed.";
+      setAiStatusState("failed");
+      setAiStatusDetail(errMsg);
+      setTestResult({ ok: false, text: errMsg });
     } finally {
       setTestLoading(false);
     }
@@ -585,7 +607,7 @@ export function App() {
     if (factReport.internal_conflicts && factReport.internal_conflicts.length > 0) {
       return factReport.internal_conflicts;
     }
-    return (factReport.items || []).filter((i) => i.status === "INTERNAL_CONFLICT" || i.status === "POTENTIAL_INCONSISTENCY");
+    return (factReport.items || []).filter((i) => ["INTERNAL_CONFLICT", "POTENTIAL_INCONSISTENCY", "MATH_OR_DATE_ERROR", "LOGICAL_OR_STATISTICAL_GAP"].includes(i.status));
   }, [factReport]);
 
   const factualChecks = useMemo(() => {
@@ -593,7 +615,7 @@ export function App() {
     if (factReport.factual_checks && factReport.factual_checks.length > 0) {
       return factReport.factual_checks;
     }
-    return (factReport.items || []).filter((i) => i.status !== "INTERNAL_CONFLICT" && i.status !== "POTENTIAL_INCONSISTENCY");
+    return (factReport.items || []).filter((i) => !["INTERNAL_CONFLICT", "POTENTIAL_INCONSISTENCY", "MATH_OR_DATE_ERROR", "LOGICAL_OR_STATISTICAL_GAP"].includes(i.status));
   }, [factReport]);
 
   const factualCounts = useMemo(() => {
@@ -601,6 +623,7 @@ export function App() {
       ALL: factualChecks.length,
       FACTUALLY_INCONSISTENT: 0,
       SUPPORTED: 0,
+      NOT_EXTERNALLY_VERIFIABLE: 0,
       UNVERIFIED: 0,
     };
     for (const item of factualChecks) {
@@ -740,7 +763,10 @@ export function App() {
               <div className="mv-status-card">
                 <div className="mv-status-header">
                   <span className={`status-dot ${backendOnline ? "online" : "offline"}`} />
-                  <span>{backendOnline ? "Ready" : "Starting up..."}</span>
+                  <span>Local Engine: {backendOnline ? "Ready" : "Starting..."}</span>
+                </div>
+                <div className="mv-status-sub" title={aiStatusDetail}>
+                  AI Keys: {configuredKeyCount + envKeyCount} ({aiStatusState === "valid" ? "Active" : aiStatusState === "failed" ? "Fallback" : "Untested"})
                 </div>
                 <button className="mv-refresh-btn" onClick={() => refreshDocuments()}>
                   <RefreshCw size={12} /> {documents.length} document
@@ -1092,9 +1118,10 @@ export function App() {
                     <div className="fact-report-container">
                       {factReport.mode === "fallback_no_ai" && (
                         <div className="info-banner">
-                          <strong>Reference Fallback Mode:</strong> AI keys were absent or
-                          unavailable, so local conflict scanning and live public institutional
-                          references ran automatically.
+                          <strong>Reference Fallback Mode:</strong>{" "}
+                          {factReport.status_note
+                            ? `${factReport.status_note} ? Local math/date/logic checks and public reference filtering ran automatically.`
+                            : "AI verification was not run; local analytical checks and reference lookup ran."}
                         </div>
                       )}
 
@@ -1126,8 +1153,12 @@ export function App() {
                             <strong>{factReport.confirmed_contradictions_count ?? internalConflicts.length}</strong>
                           </div>
                           <div className="metric-chip">
-                            <span>Potential Inconsistencies</span>
+                            <span>Potential / Math Issues</span>
                             <strong>{factReport.potential_inconsistencies_count ?? 0}</strong>
+                          </div>
+                          <div className="metric-chip">
+                            <span>Logical / Stat Gaps</span>
+                            <strong>{factReport.logical_gaps_count ?? 0}</strong>
                           </div>
                           <div className="metric-chip">
                             <span>External Errors</span>
@@ -1148,7 +1179,7 @@ export function App() {
                         {/* LEFT COLUMN: INTERNAL & CROSS-DOC CONFLICTS */}
                         <div className="mv-card fact-column-panel">
                           <div className="card-top-action">
-                            <h3>1. Internal & Cross-Doc Conflicts</h3>
+                            <h3>1. Internal, Math & Reasoning</h3>
                             <span className="pill">{internalConflicts.length}</span>
                           </div>
 
@@ -1171,6 +1202,9 @@ export function App() {
                                     <blockquote className="fact-quote">"{item.quote}"</blockquote>
                                   )}
                                   <p className="fact-explanation">{item.explanation}</p>
+                                  {item.recommended_correction && (
+                                    <p className="correction-note"><strong>Suggested fix:</strong> {item.recommended_correction}</p>
+                                  )}
                                 </div>
                               ))}
                             </div>
@@ -1193,6 +1227,7 @@ export function App() {
                                   `Inconsistent (${factualCounts.FACTUALLY_INCONSISTENT})`,
                                 ],
                                 ["SUPPORTED", `Supported (${factualCounts.SUPPORTED})`],
+                                ["NOT_EXTERNALLY_VERIFIABLE", `Internal-Only (${factualCounts.NOT_EXTERNALLY_VERIFIABLE})`],
                                 ["UNVERIFIED", `Unverified (${factualCounts.UNVERIFIED})`],
                               ] as Array<[FactualFilter, string]>
                             ).map(([key, label]) => (
@@ -1244,6 +1279,9 @@ export function App() {
                                     <blockquote className="fact-quote">"{item.quote}"</blockquote>
                                   )}
                                   <p className="fact-explanation">{item.explanation}</p>
+                                  {item.recommended_correction && (
+                                    <p className="correction-note"><strong>Suggested fix:</strong> {item.recommended_correction}</p>
+                                  )}
                                 </div>
                               ))}
                             </div>
@@ -1289,6 +1327,40 @@ export function App() {
                               </a>
                             ))}
                           </div>
+                        </div>
+                      )}
+
+                      {factReport.audit_trail && factReport.audit_trail.length > 0 && (
+                        <div className="mv-card">
+                          <div className="card-top-action" style={{ marginBottom: showAuditTrail ? 12 : 0 }}>
+                            <h3>Analysis Audit Trail ({factReport.audit_trail.length})</h3>
+                            <button
+                              type="button"
+                              className="btn-secondary"
+                              onClick={() => setShowAuditTrail((v) => !v)}
+                            >
+                              {showAuditTrail ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+                              {showAuditTrail ? "Hide Trail" : "View Trail"}
+                            </button>
+                          </div>
+                          {showAuditTrail && (
+                            <div className="claims-grid">
+                              {factReport.audit_trail.map((entry, idx) => (
+                                <div key={idx} className="chunk-card">
+                                  <div className="chunk-card-header">
+                                    <strong>
+                                      {entry.finding_id} ? {entry.classification}
+                                    </strong>
+                                    <span className="tier-pill">Confidence: {entry.confidence}</span>
+                                  </div>
+                                  <p style={{ marginBottom: 4 }}>
+                                    <strong>Basis:</strong> {entry.comparison_basis}
+                                  </p>
+                                  <p className="muted-text">{entry.reason}</p>
+                                </div>
+                              ))}
+                            </div>
+                          )}
                         </div>
                       )}
                     </div>
