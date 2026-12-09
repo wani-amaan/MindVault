@@ -21,7 +21,9 @@ from src.backend.authoritative_sources import (
 )
 from src.backend.database import DatabaseEngine
 from src.backend.ingestion import split_into_chunks
+from pydantic import BaseModel, Field, ValidationError
 from src.backend.models import (
+    ExecutionDiagnostics,
     AuditTrailEntry,
     AuthoritativeSource,
     ChunkRecord,
@@ -171,19 +173,167 @@ class TypedQuantity:
     direction: str  # UP | DOWN | STATE
 
 
+class _LLMClaimSchema(BaseModel):
+    exact_text: str = ""
+    subject: Optional[str] = "Unknown"
+    relationship: Optional[str] = "states"
+    time_period: Optional[str] = None
+    value_and_unit: Optional[str] = None
+    metric_and_denominator: Optional[str] = None
+    geographic_scope: Optional[str] = None
+    population_or_group: Optional[str] = None
+    conditions: Optional[str] = None
+    is_externally_verifiable: bool = True
+    search_query: Optional[str] = None
+
+
+class _LLMExtractSchema(BaseModel):
+    claims: List[_LLMClaimSchema] = Field(default_factory=list)
+
+
+class _LLMConflictItemSchema(BaseModel):
+    claim_a_id: Optional[str] = None
+    claim_b_id: Optional[str] = None
+    status: Optional[str] = "INTERNAL_CONFLICT"
+    claim: Optional[str] = "Conflict detected"
+    quote: Optional[str] = ""
+    comparison_basis: Optional[str] = None
+    explanation: Optional[str] = ""
+    confidence: Optional[str] = "MEDIUM"
+    recommended_correction: Optional[str] = None
+
+
+class _LLMConflictsSchema(BaseModel):
+    conflicts: List[_LLMConflictItemSchema] = Field(default_factory=list)
+
+
+class _LLMVerifyItemSchema(BaseModel):
+    claim_id: Optional[str] = None
+    claim: Optional[str] = None
+    status: Optional[str] = "UNVERIFIED"
+    confidence: Optional[str] = "MEDIUM"
+    evidence_strength: Optional[str] = None
+    explanation: Optional[str] = ""
+    evidence_summary: Optional[str] = None
+    recommended_correction: Optional[str] = None
+    source_url: Optional[str] = None
+    source_name: Optional[str] = None
+
+
+class _LLMVerifySchema(BaseModel):
+    summary: Optional[str] = None
+    results: List[_LLMVerifyItemSchema] = Field(default_factory=list)
+
+
+def _extract_balanced_json(text: str) -> str:
+    """Extracts the outermost JSON object from text, ignoring fences and surrounding prose."""
+    cleaned = text.strip().lstrip("\ufeff")
+    cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned, flags=re.I)
+    cleaned = re.sub(r"\s*```\s*$", "", cleaned)
+    start = cleaned.find("{")
+    if start == -1:
+        return cleaned
+    depth = 0
+    in_str = False
+    esc = False
+    end = -1
+    for i in range(start, len(cleaned)):
+        ch = cleaned[i]
+        if esc:
+            esc = False
+            continue
+        if ch == "\\":
+            esc = True
+            continue
+        if ch == '"':
+            in_str = not in_str
+            continue
+        if not in_str:
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    end = i
+                    break
+    return cleaned[start : end + 1] if end != -1 else cleaned[start:]
+
+
+def _recover_truncated_json_array(candidate: str) -> Optional[Dict[str, Any]]:
+    """Recovers complete objects from a truncated JSON array (e.g. cut off by max_tokens)."""
+    for array_key in ("claims", "conflicts", "results"):
+        m = re.search(rf'"{array_key}"\s*:\s*\[', candidate)
+        if not m:
+            continue
+        arr_start = m.end()
+        items: List[Any] = []
+        i = arr_start
+        while i < len(candidate):
+            obj_start = candidate.find("{", i)
+            if obj_start == -1:
+                break
+            depth = 0
+            in_str = False
+            esc = False
+            obj_end = -1
+            for j in range(obj_start, len(candidate)):
+                ch = candidate[j]
+                if esc:
+                    esc = False
+                    continue
+                if ch == "\\":
+                    esc = True
+                    continue
+                if ch == '"':
+                    in_str = not in_str
+                    continue
+                if not in_str:
+                    if ch == "{":
+                        depth += 1
+                    elif ch == "}":
+                        depth -= 1
+                        if depth == 0:
+                            obj_end = j
+                            break
+            if obj_end == -1:
+                break
+            obj_str = re.sub(r",\s*([}\]])", r"\1", candidate[obj_start : obj_end + 1])
+            try:
+                items.append(json.loads(obj_str, strict=False))
+            except Exception:
+                pass
+            i = obj_end + 1
+        if items:
+            return {array_key: items}
+    return None
+
+
+def _repair_common_json_issues(candidate: str) -> str:
+    repaired = re.sub(r",\s*([}\]])", r"\1", candidate)
+    repaired = repaired.replace("\u201c", '\\"').replace("\u201d", '\\"')
+    repaired = re.sub(r"\}\s*\{", "}, {", repaired)
+    repaired = re.sub(r'("\s*)\n(\s*")', r'\1,\n\2', repaired)
+    return repaired
+
+
 def _parse_json_payload(raw_text: str) -> Dict[str, Any]:
-    cleaned = raw_text.strip()
-    fence_match = re.search(r"```(?:json)?\s*(\{.*\})\s*```", cleaned, flags=re.DOTALL)
-    if fence_match:
-        cleaned = fence_match.group(1)
-    else:
-        brace_start = cleaned.find("{")
-        brace_end = cleaned.rfind("}")
-        if brace_start != -1 and brace_end > brace_start:
-            cleaned = cleaned[brace_start : brace_end + 1]
-    # Remove trailing commas before } or ] that LLMs sometimes emit
-    cleaned = re.sub(r",\s*([}\]])", r"\1", cleaned)
-    return json.loads(cleaned)
+    if not raw_text or not raw_text.strip():
+        raise json.JSONDecodeError("Empty response", "", 0)
+
+    candidate = _extract_balanced_json(raw_text)
+    for attempt_str in (candidate, _repair_common_json_issues(candidate)):
+        try:
+            data = json.loads(attempt_str, strict=False)
+            if isinstance(data, dict):
+                return data
+        except json.JSONDecodeError:
+            pass
+
+    recovered = _recover_truncated_json_array(candidate)
+    if recovered is not None:
+        return recovered
+
+    return json.loads(candidate, strict=False)
 
 
 def _strip_calendar_dates(text: str) -> str:
@@ -825,6 +975,45 @@ class DocumentFactChecker:
         self.db = db
         self.router = router or MultiProviderAIRouter()
 
+    async def _generate_validated_json(
+        self,
+        prompt: str,
+        schema_cls: type[BaseModel],
+        ui_keys: Optional[ProviderKeys],
+        diagnostics: Dict[str, Any],
+        max_tokens: int = 4096,
+    ) -> Tuple[BaseModel, str]:
+        last_exc: Optional[Exception] = None
+        for attempt in range(2):
+            effective_prompt = prompt if attempt == 0 else (
+                prompt + "\n\nCRITICAL: Your previous output had invalid JSON syntax. Return strictly valid RFC-8259 JSON only, escaping all internal quotes."
+            )
+            try:
+                raw_out, used = await self.router.generate(
+                    effective_prompt, ui_keys=ui_keys, max_tokens=max_tokens, json_mode=True
+                )
+            except TypeError:
+                raw_out, used = await self.router.generate(
+                    effective_prompt, ui_keys=ui_keys, max_tokens=max_tokens
+                )
+            try:
+                raw_dict = _parse_json_payload(raw_out)
+                validated = schema_cls.model_validate(raw_dict)
+                diagnostics["parse_status"] = "parsed_repaired" if attempt > 0 else "parsed_ok"
+                diagnostics["schema_validation_status"] = "valid"
+                diagnostics["retries"] = diagnostics.get("retries", 0) + attempt
+                return validated, used
+            except (json.JSONDecodeError, ValidationError) as exc:
+                last_exc = exc
+                diagnostics["parse_status"] = "failed"
+                diagnostics["schema_validation_status"] = "invalid"
+                diagnostics["failure_reason"] = str(exc)
+                diagnostics["retries"] = diagnostics.get("retries", 0) + 1
+        assert last_exc is not None
+        if isinstance(last_exc, ValidationError):
+            raise json.JSONDecodeError(str(last_exc), "", 0)
+        raise last_exc
+
     def _chunks_from_doc(self, doc: Dict[str, Any]) -> List[ChunkRecord]:
         doc_id = doc["id"]
         raw_chunks = doc.get("chunks") or []
@@ -849,6 +1038,7 @@ class DocumentFactChecker:
         title: str,
         chunks: Sequence[ChunkRecord],
         ui_keys: Optional[ProviderKeys],
+        diagnostics: Optional[Dict[str, Any]] = None,
     ) -> Tuple[List[ExtractedClaim], List[str], str]:
         batches: List[List[ChunkRecord]] = []
         cur_batch: List[ChunkRecord] = []
@@ -884,10 +1074,13 @@ class DocumentFactChecker:
                 title=title,
                 sections_text="\n\n---\n\n".join(formatted),
             )
+            diag = diagnostics if diagnostics is not None else {}
             try:
-                raw_out, used = await self.router.generate(prompt, ui_keys=ui_keys, max_tokens=4096)
+                validated, used = await self._generate_validated_json(
+                    prompt, _LLMExtractSchema, ui_keys, diag, max_tokens=4096
+                )
                 provider_used = used
-                parsed = _parse_json_payload(raw_out)
+                parsed = validated.model_dump()
             except (NoAIKeysError, AllProvidersFailedError, json.JSONDecodeError):
                 if batch_idx == 0:
                     raise
@@ -971,6 +1164,7 @@ class DocumentFactChecker:
         raw_text: str,
         other_docs_str: str,
         ui_keys: Optional[ProviderKeys],
+        diagnostics: Optional[Dict[str, Any]] = None,
     ) -> List[FactCheckClaimItem]:
         if len(claims) < 2 and other_docs_str == "(None)":
             return detect_local_internal_conflicts(raw_text)
@@ -998,8 +1192,10 @@ class DocumentFactChecker:
                 claims_json=json.dumps(compact_claims, indent=1),
                 other_docs=other_docs_str,
             )
-            raw_out, _ = await self.router.generate(prompt, ui_keys=ui_keys, max_tokens=4096)
-            parsed = _parse_json_payload(raw_out)
+            validated, _ = await self._generate_validated_json(
+                prompt, _LLMConflictsSchema, ui_keys, diagnostics if diagnostics is not None else {}, max_tokens=4096
+            )
+            parsed = validated.model_dump()
             ai_items = self._enforce_compatibility_gate(parsed.get("conflicts") or [], claim_map)
         else:
             seen_keys = set()
@@ -1010,8 +1206,10 @@ class DocumentFactChecker:
                     other_docs=other_docs_str,
                 )
                 try:
-                    raw_out, _ = await self.router.generate(prompt, ui_keys=ui_keys, max_tokens=4096)
-                    parsed = _parse_json_payload(raw_out)
+                    validated, _ = await self._generate_validated_json(
+                        prompt, _LLMConflictsSchema, ui_keys, diagnostics if diagnostics is not None else {}, max_tokens=4096
+                    )
+                    parsed = validated.model_dump()
                     for item in self._enforce_compatibility_gate(parsed.get("conflicts") or [], claim_map):
                         k = item.claim.lower().strip()
                         if k not in seen_keys:
@@ -1035,6 +1233,7 @@ class DocumentFactChecker:
         claims: Sequence[ExtractedClaim],
         sources: List[AuthoritativeSource],
         ui_keys: Optional[ProviderKeys],
+        diagnostics: Optional[Dict[str, Any]] = None,
     ) -> Tuple[List[FactCheckClaimItem], List[str], str]:
         source_map = {s.url: s for s in sources}
         sources_str = (
@@ -1061,9 +1260,11 @@ class DocumentFactChecker:
                 sources_context=sources_str,
             )
             try:
-                raw_out, used = await self.router.generate(prompt, ui_keys=ui_keys, max_tokens=4096)
+                validated, used = await self._generate_validated_json(
+                    prompt, _LLMVerifySchema, ui_keys, diagnostics if diagnostics is not None else {}, max_tokens=4096
+                )
                 provider_used = used
-                parsed = _parse_json_payload(raw_out)
+                parsed = validated.model_dump()
             except (NoAIKeysError, AllProvidersFailedError, json.JSONDecodeError):
                 if i == 0:
                     raise
@@ -1231,21 +1432,40 @@ class DocumentFactChecker:
             else "(None)"
         )
 
+        diag: Dict[str, Any] = {
+            "retries": 0,
+            "parse_status": "not_run",
+            "schema_validation_status": "not_run",
+            "failure_reason": None,
+            "subsystems": {
+                "claim_extraction": "pending",
+                "numerical_date_logic": "pending",
+                "contradiction_analysis": "pending",
+                "external_retrieval": "pending",
+                "external_verification": "pending",
+            },
+        }
         try:
             extracted_claims, ai_queries, provider_used = await self._extract_claims_ai(
-                title, chunks, ui_keys
+                title, chunks, ui_keys, diagnostics=diag
             )
+            diag["subsystems"]["claim_extraction"] = "completed"
             topic_queries = ai_queries or extract_search_queries(title, raw_text, limit=12)
             domain, sources, discovered_count = await gather_sources_for_topics(
                 title, raw_text, topic_queries=topic_queries, max_sources=28
             )
+            diag["subsystems"]["external_retrieval"] = "completed" if sources else "partial"
 
             internal_conflicts = await self._analyze_contradictions_ai(
-                extracted_claims, raw_text, other_docs_str, ui_keys
+                extracted_claims, raw_text, other_docs_str, ui_keys, diagnostics=diag
             )
+            diag["subsystems"]["contradiction_analysis"] = "completed"
+            diag["subsystems"]["numerical_date_logic"] = "completed"
+
             factual_checks, summaries, verify_provider = await self._verify_claims_ai(
-                extracted_claims, sources, ui_keys
+                extracted_claims, sources, ui_keys, diagnostics=diag
             )
+            diag["subsystems"]["external_verification"] = "completed"
             provider_used = verify_provider or provider_used
 
         except (NoAIKeysError, AllProvidersFailedError, json.JSONDecodeError) as exc:
@@ -1253,6 +1473,12 @@ class DocumentFactChecker:
             domain, sources, discovered_count = await gather_sources_for_topics(
                 title, raw_text, topic_queries=fallback_queries, max_sources=16
             )
+            diag["subsystems"]["claim_extraction"] = "fallback"
+            diag["subsystems"]["numerical_date_logic"] = "completed"
+            diag["subsystems"]["contradiction_analysis"] = "fallback"
+            diag["subsystems"]["external_retrieval"] = "completed" if sources else "partial"
+            diag["subsystems"]["external_verification"] = "skipped"
+            diag["failure_reason"] = diag.get("failure_reason") or str(exc)
             report = self._build_no_ai_fallback_report(
                 doc_id=doc_id,
                 raw_text=raw_text,
@@ -1261,6 +1487,18 @@ class DocumentFactChecker:
                 sources=sources,
                 discovered_count=discovered_count,
                 reason=str(exc),
+            )
+            meta = getattr(self.router, "last_call_meta", {}) or {}
+            report.execution_diagnostics = ExecutionDiagnostics(
+                provider=meta.get("provider"),
+                model=meta.get("model"),
+                request_status=meta.get("request_status", "failed"),
+                parse_status=diag.get("parse_status", "not_run"),
+                schema_validation_status=diag.get("schema_validation_status", "not_run"),
+                retries=int(diag.get("retries", 0)),
+                failure_reason=diag["failure_reason"],
+                fallback_activated=True,
+                subsystems=diag["subsystems"],
             )
             await self.db.save_fact_check(report)
             return report
@@ -1301,6 +1539,18 @@ class DocumentFactChecker:
         )
 
         audit_trail = _build_audit_trail(internal_conflicts, factual_checks)
+        meta = getattr(self.router, "last_call_meta", {}) or {}
+        exec_diag = ExecutionDiagnostics(
+            provider=meta.get("provider") or provider_used.split(" ")[0],
+            model=meta.get("model"),
+            request_status=meta.get("request_status", "http_200"),
+            parse_status=diag.get("parse_status", "parsed_ok"),
+            schema_validation_status=diag.get("schema_validation_status", "valid"),
+            retries=int(diag.get("retries", 0)),
+            failure_reason=None,
+            fallback_activated=False,
+            subsystems=diag["subsystems"],
+        )
 
         report = FactCheckReport(
             document_id=doc_id,
@@ -1320,6 +1570,7 @@ class DocumentFactChecker:
             unverified_count=unverified_cnt,
             sources_discovered_count=discovered_count,
             sources_evaluated_count=evaluated_cnt,
+            execution_diagnostics=exec_diag,
             audit_trail=audit_trail,
             extracted_claims=extracted_claims,
             internal_conflicts=internal_conflicts,

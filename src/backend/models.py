@@ -130,6 +130,18 @@ class FactCheckRequest(BaseModel):
     api_keys: Optional[ProviderKeys] = None
 
 
+class ExecutionDiagnostics(BaseModel):
+    provider: Optional[str] = None
+    model: Optional[str] = None
+    request_status: str = "not_run"
+    parse_status: str = "not_run"
+    schema_validation_status: str = "not_run"
+    retries: int = 0
+    failure_reason: Optional[str] = None
+    fallback_activated: bool = False
+    subsystems: dict = Field(default_factory=dict)
+
+
 class FactCheckReport(BaseModel):
     id: str = Field(default_factory=generate_uuid)
     document_id: str
@@ -149,6 +161,7 @@ class FactCheckReport(BaseModel):
     unverified_count: int = 0
     sources_discovered_count: int = 0
     sources_evaluated_count: int = 0
+    execution_diagnostics: Optional[ExecutionDiagnostics] = None
     audit_trail: List[AuditTrailEntry] = Field(default_factory=list)
     extracted_claims: List[ExtractedClaim] = Field(default_factory=list)
     internal_conflicts: List[FactCheckClaimItem] = Field(default_factory=list)

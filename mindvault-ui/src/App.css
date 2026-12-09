@@ -1400,16 +1400,23 @@ textarea {
 }
 
 .fact-card.status-LOGICAL_OR_STATISTICAL_GAP {
-  border-left-color: #0369a1;
+  border-left-color: #7c3aed;
 }
 
 .badge-LOGICAL_OR_STATISTICAL_GAP {
-  background-color: rgba(3, 105, 161, 0.12);
-  color: #0369a1;
+  background-color: rgba(124, 58, 237, 0.12);
+  color: #6d28d9;
 }
 
 .mv-app[data-theme="dark"] .badge-LOGICAL_OR_STATISTICAL_GAP {
-  color: #7dd3fc;
+  color: #c4b5fd;
+}
+
+.diag-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 10px;
 }
 
 .fact-card.status-NOT_EXTERNALLY_VERIFIABLE {

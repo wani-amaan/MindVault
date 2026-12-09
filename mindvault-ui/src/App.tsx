@@ -287,6 +287,7 @@ export function App() {
   const [readerSearch, setReaderSearch] = useState("");
   const [activeSearchQuery, setActiveSearchQuery] = useState("");
   const [searchHits, setSearchHits] = useState<SearchHit[] | null>(null);
+  const [readerJumpQuery, setReaderJumpQuery] = useState<string>("");
 
   // Fact-check state
   const [factReport, setFactReport] = useState<FactCheckReport | null>(null);
@@ -378,6 +379,7 @@ export function App() {
           setFactualFilter("ALL");
           setFactError(null);
           setFactSuccess(null);
+          setReaderJumpQuery("");
         }
       } catch (err) {
         console.error("Failed to load document detail", err);
@@ -492,6 +494,19 @@ export function App() {
     } catch (err) {
       console.error("Search failed", err);
     }
+  };
+
+  const handleJumpToPassage = (quoteText: string) => {
+    const clean = quoteText.split("|")[0].trim();
+    const terms = clean
+      .replace(/[^a-zA-Z0-9\s]/g, " ")
+      .split(/\s+/)
+      .filter((w) => w.length >= 4)
+      .slice(0, 6)
+      .join(" ");
+    setReaderJumpQuery(terms);
+    setSearchHits(null);
+    setActiveTab("reader");
   };
 
   const handleRunFactCheck = async () => {
@@ -1012,6 +1027,11 @@ export function App() {
                       <div className="mv-card reader-panel">
                         <div className="card-top-action">
                           <h3>{selectedDoc.title}</h3>
+                        {readerJumpQuery && (
+                          <button className="btn-secondary" onClick={() => setReaderJumpQuery("")}>
+                            Clear Highlight
+                          </button>
+                        )}
                           <div className="header-controls">
                             <span className="pill">
                               {countWords(selectedDoc.raw_text).toLocaleString()} words
@@ -1019,7 +1039,7 @@ export function App() {
                             <span className="pill">{selectedDoc.source_type.toUpperCase()}</span>
                           </div>
                         </div>
-                        <div className="reader-raw-text">{selectedDoc.raw_text}</div>
+                        <div className="reader-raw-text">{readerJumpQuery ? highlightKeywords(selectedDoc.raw_text, readerJumpQuery) : selectedDoc.raw_text}</div>
                       </div>
 
                       <div className="mv-card reader-panel">
@@ -1036,7 +1056,7 @@ export function App() {
                                 <span className="pill">Section {c.chunk_index + 1}</span>
                                 <span className="muted-text">Page {c.page_number}</span>
                               </div>
-                              <p>{c.content}</p>
+                              <p>{readerJumpQuery ? highlightKeywords(c.content, readerJumpQuery) : c.content}</p>
                             </div>
                           ))}
                         </div>
@@ -1172,6 +1192,29 @@ export function App() {
                             </strong>
                           </div>
                         </div>
+                        {factReport.execution_diagnostics && (
+                          <div className="diag-strip">
+                            <span className="tier-pill">
+                              Model: {factReport.execution_diagnostics.model || "n/a"}
+                            </span>
+                            <span className="tier-pill">
+                              JSON Parse: {factReport.execution_diagnostics.parse_status}
+                            </span>
+                            <span className="tier-pill">
+                              Schema: {factReport.execution_diagnostics.schema_validation_status}
+                            </span>
+                            <span className="tier-pill">
+                              Retries: {factReport.execution_diagnostics.retries}
+                            </span>
+                            {Object.entries(factReport.execution_diagnostics.subsystems || {}).map(
+                              ([k, v]) => (
+                                <span key={k} className="tier-pill">
+                                  {k.replace(/_/g, " ")}: {v}
+                                </span>
+                              )
+                            )}
+                          </div>
+                        )}
                       </div>
 
                       {/* TWO-COLUMN SIDE-BY-SIDE REPORT */}
@@ -1199,7 +1242,10 @@ export function App() {
                                   </div>
                                   <h4>{item.claim}</h4>
                                   {item.quote && (
-                                    <blockquote className="fact-quote">"{item.quote}"</blockquote>
+                                    <>
+                                      <blockquote className="fact-quote">"{item.quote}"</blockquote>
+                                      <button type="button" className="sources-toggle-btn" onClick={() => handleJumpToPassage(item.quote)}>View in Reader</button>
+                                    </>
                                   )}
                                   <p className="fact-explanation">{item.explanation}</p>
                                   {item.recommended_correction && (
@@ -1276,7 +1322,10 @@ export function App() {
                                   </div>
                                   <h4>{item.claim}</h4>
                                   {item.quote && (
-                                    <blockquote className="fact-quote">"{item.quote}"</blockquote>
+                                    <>
+                                      <blockquote className="fact-quote">"{item.quote}"</blockquote>
+                                      <button type="button" className="sources-toggle-btn" onClick={() => handleJumpToPassage(item.quote)}>View in Reader</button>
+                                    </>
                                   )}
                                   <p className="fact-explanation">{item.explanation}</p>
                                   {item.recommended_correction && (

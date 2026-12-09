@@ -11,6 +11,7 @@ import aiosqlite
 
 from src.backend.models import (
     AuditTrailEntry,
+    ExecutionDiagnostics,
     AuthoritativeSource,
     ChunkRecord,
     DocumentRecord,
@@ -73,6 +74,7 @@ CREATE TABLE IF NOT EXISTS fact_checks (
     unverified_count INTEGER NOT NULL DEFAULT 0,
     sources_discovered_count INTEGER NOT NULL DEFAULT 0,
     sources_evaluated_count INTEGER NOT NULL DEFAULT 0,
+    execution_diagnostics_json TEXT,
     audit_trail_json TEXT NOT NULL DEFAULT '[]',
     extracted_claims_json TEXT NOT NULL DEFAULT '[]',
     internal_conflicts_json TEXT NOT NULL DEFAULT '[]',
@@ -125,6 +127,7 @@ class DatabaseEngine:
                 ("unverified_count", "INTEGER NOT NULL DEFAULT 0"),
                 ("sources_discovered_count", "INTEGER NOT NULL DEFAULT 0"),
                 ("sources_evaluated_count", "INTEGER NOT NULL DEFAULT 0"),
+                ("execution_diagnostics_json", "TEXT"),
                 ("audit_trail_json", "TEXT NOT NULL DEFAULT '[]'"),
                 ("extracted_claims_json", "TEXT NOT NULL DEFAULT '[]'"),
                 ("internal_conflicts_json", "TEXT NOT NULL DEFAULT '[]'"),
@@ -317,10 +320,10 @@ class DatabaseEngine:
                     confirmed_contradictions_count, potential_inconsistencies_count,
                     logical_gaps_count, external_errors_count, supported_count, unverified_count,
                     sources_discovered_count, sources_evaluated_count,
-                    audit_trail_json, extracted_claims_json, internal_conflicts_json, factual_checks_json,
+                    execution_diagnostics_json, audit_trail_json, extracted_claims_json, internal_conflicts_json, factual_checks_json,
                     items_json, sources_json, wikipedia_sources_json, created_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     report.id,
@@ -341,6 +344,7 @@ class DatabaseEngine:
                     report.unverified_count,
                     report.sources_discovered_count,
                     report.sources_evaluated_count,
+                    json.dumps(report.execution_diagnostics.model_dump()) if report.execution_diagnostics else None,
                     json.dumps([a.model_dump() for a in report.audit_trail]),
                     json.dumps([c.model_dump() for c in report.extracted_claims]),
                     json.dumps([i.model_dump() for i in report.internal_conflicts]),
@@ -385,6 +389,8 @@ class DatabaseEngine:
                         i for i in items if i.status not in (FactCheckStatus.INTERNAL_CONFLICT, FactCheckStatus.POTENTIAL_INCONSISTENCY)
                     ]
 
+                diag_raw = json.loads(data['execution_diagnostics_json']) if data.get('execution_diagnostics_json') else None
+                diag = ExecutionDiagnostics(**diag_raw) if diag_raw else None
                 audit_trail = [
                     AuditTrailEntry(**a) for a in json.loads(data.get("audit_trail_json") or "[]")
                 ]
@@ -413,6 +419,7 @@ class DatabaseEngine:
                     unverified_count=int(data.get("unverified_count") or 0),
                     sources_discovered_count=int(data.get("sources_discovered_count") or 0),
                     sources_evaluated_count=int(data.get("sources_evaluated_count") or 0),
+                    execution_diagnostics=diag,
                     audit_trail=audit_trail,
                     extracted_claims=extracted,
                     internal_conflicts=internal_conflicts,

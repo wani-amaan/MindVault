@@ -100,6 +100,18 @@ export interface FactCheckClaimItem {
   page_number?: number | null;
 }
 
+export interface ExecutionDiagnostics {
+  provider?: string | null;
+  model?: string | null;
+  request_status: string;
+  parse_status: string;
+  schema_validation_status: string;
+  retries: number;
+  failure_reason?: string | null;
+  fallback_activated: boolean;
+  subsystems: Record<string, string>;
+}
+
 export interface FactCheckReport {
   id: string;
   document_id: string;
@@ -119,6 +131,7 @@ export interface FactCheckReport {
   unverified_count?: number;
   sources_discovered_count?: number;
   sources_evaluated_count?: number;
+  execution_diagnostics?: ExecutionDiagnostics | null;
   audit_trail?: AuditTrailEntry[];
   internal_conflicts: FactCheckClaimItem[];
   factual_checks: FactCheckClaimItem[];
