@@ -444,3 +444,18 @@ class DatabaseEngine:
                 (exclude_doc_id, limit),
             ) as cursor:
                 return [dict(r) for r in await cursor.fetchall()]
+
+    async def get_other_documents_full(self, exclude_doc_id: str, limit: int = 5) -> List[Dict[str, str]]:
+        async with aiosqlite.connect(self.db_path) as db:
+            db.row_factory = aiosqlite.Row
+            async with db.execute(
+                """
+                SELECT id, title, raw_text
+                FROM documents
+                WHERE id != ?
+                ORDER BY created_at DESC
+                LIMIT ?
+                """,
+                (exclude_doc_id, limit),
+            ) as cursor:
+                return [dict(r) for r in await cursor.fetchall()]

@@ -84,6 +84,7 @@ class MultiProviderAIRouter:
         self.timeout_seconds = timeout_seconds
         self._cooldowns: Dict[str, float] = {}
         self.last_call_meta: Dict[str, Any] = {}
+        self._last_finish_reason: Optional[str] = None
 
     def clear_cooldowns(self) -> None:
         self._cooldowns.clear()
@@ -117,9 +118,11 @@ class MultiProviderAIRouter:
         last_exc: Optional[Exception] = None
         for model in self.GEMINI_MODELS:
             url = self.GEMINI_URL_TEMPLATE.format(model=model)
-            gen_cfg: Dict[str, Any] = {"temperature": 0.1, "maxOutputTokens": max_tokens}
+            effective_max = max(max_tokens, 16384) if json_mode else max_tokens
+            gen_cfg: Dict[str, Any] = {"temperature": 0.1, "maxOutputTokens": effective_max}
             if json_mode:
                 gen_cfg["responseMimeType"] = "application/json"
+                gen_cfg["thinkingConfig"] = {"thinkingBudget": 0}
 
             resp = await client.post(
                 f"{url}?key={api_key}",
@@ -128,8 +131,16 @@ class MultiProviderAIRouter:
                     "generationConfig": gen_cfg,
                 },
             )
-            # If a model rejects responseMimeType with 400, retry same model without responseMimeType
-            if resp.status_code == 400 and json_mode:
+            if resp.status_code == 400 and "thinkingConfig" in gen_cfg:
+                gen_cfg.pop("thinkingConfig", None)
+                resp = await client.post(
+                    f"{url}?key={api_key}",
+                    json={
+                        "contents": [{"parts": [{"text": prompt}]}],
+                        "generationConfig": gen_cfg,
+                    },
+                )
+            if resp.status_code == 400 and "responseMimeType" in gen_cfg:
                 gen_cfg.pop("responseMimeType", None)
                 resp = await client.post(
                     f"{url}?key={api_key}",
@@ -146,7 +157,16 @@ class MultiProviderAIRouter:
                 continue
             resp.raise_for_status()
             data = resp.json()
-            return data["candidates"][0]["content"]["parts"][0]["text"], model
+            cand = data["candidates"][0]
+            parts = cand.get("content", {}).get("parts", [])
+            non_thought = [
+                part.get("text", "")
+                for part in parts
+                if isinstance(part, dict) and not part.get("thought") and part.get("text")
+            ]
+            text = "".join(non_thought) if non_thought else (parts[0].get("text", "") if parts else "")
+            self._last_finish_reason = cand.get("finishReason")
+            return text, model
         assert last_exc is not None
         raise last_exc
 
@@ -327,6 +347,7 @@ class MultiProviderAIRouter:
                             "request_status": "http_200",
                             "provider": provider,
                             "model": used_model,
+                            "finish_reason": self._last_finish_reason,
                         }
                         return text, f"{provider} (key #{idx})"
                     except httpx.HTTPStatusError as exc:

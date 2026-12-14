@@ -64,6 +64,10 @@ _NON_TOPIC_WORDS = {
     "percent", "percentage", "increase", "decrease", "total", "year", "years",
     "another", "several", "studies", "evidence", "claimed", "stated", "announced",
     "argues", "insists", "concluded", "based", "figures", "number", "numbers",
+    "unit", "units", "revenue", "profit", "operating", "operational", "consolidated",
+    "expenditure", "expenses", "growth", "decline", "customers", "employees",
+    "production", "productivity", "complaints", "margin", "output", "annual",
+    "fiscal", "financial", "crore", "lakh", "automation", "quality", "volume",
 }
 
 _INTERNAL_ENTITY_PATTERNS = (
@@ -73,6 +77,9 @@ _INTERNAL_ENTITY_PATTERNS = (
     r"\bthe\s+transportation\s+minister\b",
     r"\b(?:its|our|the)\s+(?:report|survey|programme|program|strategy|financial\s+statements?)\b",
     r"\bin\s+(?:its|an|another)\s+(?:appendix|section|introduction|executive\s+summary)\b",
+    r"\b(?:consolidated|operating|previous|current)[-\s]+(?:revenue|profit|margin|expenditure|expenses|sales\s+volume|workforce|complaints)\b",
+    r"\b(?:sales\s+volume|customer\s+complaints|fy\s*\d{4})\b",
+    r"(?:\$|\u20ac|\u00a3|\u20b9)\s*\d[\d,]*(?:\.\d+)?\s*(?:crore|lakh)",
 )
 
 

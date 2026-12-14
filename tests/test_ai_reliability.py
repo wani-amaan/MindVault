@@ -141,3 +141,63 @@ async def test_retry_recovers_from_malformed_json_and_records_diagnostics(
     assert report.execution_diagnostics.retries >= 1
     assert report.execution_diagnostics.subsystems["claim_extraction"] == "completed"
     assert report.execution_diagnostics.subsystems["external_verification"] == "completed"
+
+
+@pytest.mark.asyncio
+async def test_gemini_skips_thought_parts_and_sets_thinking_budget(monkeypatch: pytest.MonkeyPatch) -> None:
+    sent_payloads: list[dict] = []
+
+    class MockClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def post(self, url: str, headers=None, json=None):
+            sent_payloads.append(json or {})
+            req = httpx.Request("POST", url)
+            return httpx.Response(
+                200,
+                request=req,
+                json={
+                    "candidates": [
+                        {
+                            "finishReason": "STOP",
+                            "content": {
+                                "parts": [
+                                    {"thought": True, "text": "Internal reasoning trace..."},
+                                    {"text": '{"claims": [{"exact_text": "Revenue was \u20b91,150 crore."}]}'},
+                                ]
+                            },
+                        }
+                    ]
+                },
+            )
+
+    monkeypatch.setattr(httpx, "AsyncClient", MockClient)
+    router = MultiProviderAIRouter()
+    out, _ = await router.generate("Extract", ui_keys=ProviderKeys(gemini_keys=["g1"]), json_mode=True)
+    assert "Internal reasoning" not in out
+    assert "1,150 crore" in out
+    cfg = sent_payloads[0]["generationConfig"]
+    assert cfg["maxOutputTokens"] >= 16384
+    assert cfg["thinkingConfig"] == {"thinkingBudget": 0}
+    assert router.last_call_meta["finish_reason"] == "STOP"
+
+
+def test_parse_json_handles_escaped_quotes_and_unicode() -> None:
+    # Properly escaped quotes + Unicode currency
+    raw_escaped = r'{"claims": [{"exact_text": "CEO said \"profitable\" for \u20b9850 crore.", "subject": "profitability"}]}'
+    parsed = _parse_json_payload(raw_escaped)
+    assert len(parsed["claims"]) == 1
+    assert "profitable" in parsed["claims"][0]["exact_text"]
+
+    # Unescaped interior quotes (common LLM syntax error causing Expecting ',' delimiter)
+    raw_unescaped = '{"claims": [{"exact_text": "CEO said "profitable" for \u20b9850 crore.", "subject": "profitability"}]}'
+    parsed_repaired = _parse_json_payload(raw_unescaped)
+    assert len(parsed_repaired["claims"]) == 1
+    assert "profitable" in parsed_repaired["claims"][0]["exact_text"]

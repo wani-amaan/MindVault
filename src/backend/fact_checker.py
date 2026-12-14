@@ -20,6 +20,7 @@ from src.backend.authoritative_sources import (
     is_externally_verifiable_text,
 )
 from src.backend.database import DatabaseEngine
+from src.backend.semantic_metrics import run_cross_and_financial_checks
 from src.backend.ingestion import split_into_chunks
 from pydantic import BaseModel, Field, ValidationError
 from src.backend.models import (
@@ -308,11 +309,46 @@ def _recover_truncated_json_array(candidate: str) -> Optional[Dict[str, Any]]:
     return None
 
 
+def _escape_unescaped_inner_quotes(text: str) -> str:
+    """Escapes interior double quotes inside JSON string values when not followed by :, ,, }, or ]."""
+    out: List[str] = []
+    in_str = False
+    esc = False
+    n = len(text)
+    for i, ch in enumerate(text):
+        if esc:
+            out.append(ch)
+            esc = False
+            continue
+        if ch == "\\":
+            out.append(ch)
+            esc = True
+            continue
+        if ch == '"':
+            if not in_str:
+                in_str = True
+                out.append(ch)
+            else:
+                j = i + 1
+                while j < n and text[j] in " \t\r\n":
+                    j += 1
+                next_ch = text[j] if j < n else ""
+                if next_ch in (":", ",", "}", "]", ""):
+                    in_str = False
+                    out.append(ch)
+                else:
+                    out.append('\\"')
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
 def _repair_common_json_issues(candidate: str) -> str:
     repaired = re.sub(r",\s*([}\]])", r"\1", candidate)
     repaired = repaired.replace("\u201c", '\\"').replace("\u201d", '\\"')
     repaired = re.sub(r"\}\s*\{", "}, {", repaired)
     repaired = re.sub(r'("\s*)\n(\s*")', r'\1,\n\2', repaired)
+    repaired = _escape_unescaped_inner_quotes(repaired)
     return repaired
 
 
@@ -418,7 +454,10 @@ def _infer_metric_tag(window_lower: str) -> str:
     tag_rules = [
         ("preference", ("prefer", "preference")),
         ("usage_growth", ("usage", "ridership", "journeys")),
-        ("revenue", ("revenue", "sales", "turnover")),
+        ("sales_volume", ("sales volume", "units sold")),
+        ("operating_profit_margin", ("operating profit margin", "operating margin")),
+        ("operating_profit", ("operating profit", "operating income")),
+        ("revenue", ("consolidated revenue", "total revenue", "revenue", "turnover")),
         ("budget", ("budget", "funding", "allocation")),
         ("operating_expenses", ("operating expense", "operating expenditure", "total expense")),
         ("employee_expenses", ("employee expense", "employee-related expense", "employee expenditure", "payroll")),
@@ -1143,6 +1182,12 @@ class DocumentFactChecker:
                 if metrics_are_incompatible(ca.metric_and_denominator, cb.metric_and_denominator):
                     continue
 
+            # Prevent false contradiction when principal completion + monitoring/deployment continuation coexist
+            if status == FactCheckStatus.INTERNAL_CONFLICT and ca and cb:
+                comb = f"{ca.exact_text} {cb.exact_text}".lower()
+                if any(k in comb for k in ("monitoring", "extended phase", "deployment")) and "completed" in comb:
+                    status = FactCheckStatus.POTENTIAL_INCONSISTENCY
+
             out.append(
                 FactCheckClaimItem(
                     claim=str(rc.get("claim") or "Finding").strip(),
@@ -1222,10 +1267,28 @@ class DocumentFactChecker:
         det_math = _check_date_duration_errors(_extract_sentences(raw_text)) + _check_percentage_and_math(
             _extract_sentences(raw_text)
         )
-        existing = {i.claim.lower()[:45] for i in ai_items}
-        for dm in det_math:
-            if dm.claim.lower()[:45] not in existing:
-                ai_items.append(dm)
+        def _sig(item: FactCheckClaimItem) -> Tuple[str, Tuple[str, ...]]:
+            nums = tuple(sorted(set(re.findall(r"\d[\d,]*(?:\.\d+)?", f"{item.claim} {item.quote}"))))
+            return (item.status.value, nums)
+
+        existing_claims = {i.claim.lower()[:45] for i in ai_items}
+        existing_sigs = {_sig(i) for i in ai_items if _sig(i)[1]}
+        sem_items = run_cross_and_financial_checks(
+            primary_doc_id="current",
+            primary_title=getattr(self, "_current_title", "Document"),
+            primary_text=raw_text,
+            other_docs=getattr(self, "_current_other_docs_full", []),
+        )
+        for dm in [*det_math, *sem_items]:
+            sig = _sig(dm)
+            if dm.claim.lower()[:45] in existing_claims:
+                continue
+            if sig[1] and sig in existing_sigs:
+                continue
+            existing_claims.add(dm.claim.lower()[:45])
+            if sig[1]:
+                existing_sigs.add(sig)
+            ai_items.append(dm)
         return ai_items
 
     async def _verify_claims_ai(
@@ -1326,7 +1389,30 @@ class DocumentFactChecker:
         reason: str,
     ) -> FactCheckReport:
         extracted = _fallback_extract_claims(chunks)
-        internal_items = detect_local_internal_conflicts(raw_text)
+        # Combine math/date/logic checks with clause-scoped semantic & cross-document checks
+        base_local = [
+            item
+            for item in detect_local_internal_conflicts(raw_text)
+            if item.status != FactCheckStatus.INTERNAL_CONFLICT
+            or "100% coverage" in item.claim
+            or "Target-vs-achievement" in item.claim
+            or "Impossible combined share" in item.claim
+            or "co2" in item.claim.lower()
+            or "budget" in item.claim.lower()
+        ]
+        semantic_items = run_cross_and_financial_checks(
+            primary_doc_id=doc_id,
+            primary_title=getattr(self, "_current_title", "Document"),
+            primary_text=raw_text,
+            other_docs=getattr(self, "_current_other_docs_full", []),
+        )
+        internal_items = []
+        seen_c = set()
+        for it in [*semantic_items, *base_local]:
+            ck = it.claim.lower().strip()
+            if ck not in seen_c:
+                seen_c.add(ck)
+                internal_items.append(it)
         factual_checks: List[FactCheckClaimItem] = []
 
         # Mark internal-only / unnamed-entity claims honestly instead of calling them externally verified
@@ -1425,9 +1511,11 @@ class DocumentFactChecker:
         raw_text = doc["raw_text"]
         chunks = self._chunks_from_doc(doc)
 
-        other_docs = await self.db.get_other_documents_context(exclude_doc_id=doc_id, limit=4)
+        other_docs = await self.db.get_other_documents_full(exclude_doc_id=doc_id, limit=4)
+        self._current_title = title
+        self._current_other_docs_full = other_docs
         other_docs_str = (
-            "\n\n".join(f"[{d['title']}]\n{d['excerpt']}" for d in other_docs)
+            "\n\n".join(f"[{d['title']}]\n{d['raw_text'][:6000]}" for d in other_docs)
             if other_docs
             else "(None)"
         )

@@ -5,7 +5,7 @@
 [![Version](https://img.shields.io/badge/Version-v1.0.0-1f3a5f.svg)](CHANGELOG.md)
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/Python-3.12%2B-3776AB.svg)](pyproject.toml)
-[![Tests](https://img.shields.io/badge/Tests-32%20Passing-15803d.svg)](tests/)
+[![Tests](https://img.shields.io/badge/Tests-38%20Passing-15803d.svg)](tests/)
 
 MindVault is a local desktop and web app for reading PDFs and notes, checking them for internal contradictions and factual errors, and asking grounded questions with section citations.
 
@@ -122,11 +122,12 @@ MindVault/
 │   ├── ingestion.py             # Structure-preserving chunking, PDF/TXT/MD & Vision OCR
 │   ├── ai_router.py             # Multi-provider key router, model fallback & Vision OCR
 │   ├── authoritative_sources.py # Concurrent OpenAlex/Crossref/PubMed/arXiv/Wiki fetcher
-│   └── fact_checker.py          # 4-stage atomic extraction, compatibility gate & verification
+│   ├── semantic_metrics.py      # Clause-scoped metric identity, ratio/margin & cross-doc checks
+│   └── fact_checker.py          # 4-stage JSON-mode extraction, compatibility gate & verification
 ├── mindvault-ui/
 │   ├── src/                     # React 19 + TypeScript UI & Axios client
 │   └── src-tauri/               # Tauri v2 desktop shell
-├── tests/                       # 32 unit, integration & regression tests
+├── tests/                       # 38 unit, integration & regression tests
 ├── start_mindvault.bat          # Windows 1-click launcher
 ├── .env.example                 # Environment variable template
 └── pyproject.toml               # Python dependencies & pytest config
